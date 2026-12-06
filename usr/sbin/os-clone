@@ -1,0 +1,1271 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+#
+# os-clone: keep a startable standby copy of the system.
+#
+# This program is free software: you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation, either version 3 of the License, or any later
+# version. It is distributed WITHOUT ANY WARRANTY. See
+# <http://www.gnu.org/licenses/>.
+"""
+os-clone - copy the running system to a standby set of disks.
+
+Two layouts (UEFI, x86-64, / on ext4 on a plain partition):
+- single: /boot on /, the EFI system partition (ESP) on the same disk.
+  The standby is one disk (STANDBY_ROOT_SERIAL).
+- split: the ESP and /boot on a USB stick, / on another disk (firmware
+  that cannot start from SATA). The standby is a stick
+  (STANDBY_BOOT_SERIAL) and a disk (STANDBY_ROOT_SERIAL).
+Settings: /etc/os-clone/os-clone.conf. See os-clone/README.md.
+
+  os-clone --trigger manual|timer|apt   copy now
+  os-clone --check                      check the standby, write nothing
+  os-clone --dry-run [--trigger ...]    show what a copy would do
+  os-clone --apt-hook                   for DPkg::Pre-Invoke
+  os-clone --booted-from-standby        exit 0 when running from the standby
+
+Exit statuses and the status file follow docs/engine-contract.md.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "0.1.0"
+
+CONF = os.environ.get("OS_CLONE_CONF", "/etc/os-clone/os-clone.conf")
+STATUS = "/var/lib/os-clone/status.json"
+LOCK = "/run/os-clone.lock"
+APT_MARK = "/run/os-clone.apt"
+DPKG_LOCK = "/var/lib/dpkg/lock-frontend"
+# Written on the standby while it runs (by the plugin's watcher). A copy
+# refuses to overwrite a standby that has been started since the last
+# copy (exit 10) unless --overwrite-started.
+STARTED = "/var/lib/os-clone/standby-started"
+WORK = "/run/os-clone"
+TARGET = WORK + "/target"
+# / is copied from a read-only bind view of it: that shows what is on the
+# disk under other mounts (write caches, tmpfs on /var/log), which a copy
+# of the live / would leave as empty folders.
+SOURCE = WORK + "/source"
+
+# Exit statuses (docs/engine-contract.md).
+E_OK, E_FAIL, E_USAGE, E_STANDBY, E_TARGET = 0, 1, 2, 3, 4
+E_MISSING, E_BUSY, E_SKIP, E_CHECK, E_LAYOUT = 5, 6, 7, 8, 9
+E_STARTED = 10
+RESULT = {E_OK: "ok", E_FAIL: "failed", E_USAGE: "failed",
+          E_STANDBY: "refused", E_TARGET: "refused", E_MISSING: "failed",
+          E_BUSY: "skipped", E_SKIP: "skipped", E_CHECK: "failed",
+          E_LAYOUT: "refused", E_STARTED: "refused"}
+
+# Labels of the standby's file systems. A disk holding exactly these is
+# "an earlier copy" and may be written again; anything else is refused.
+L_ESP = "STANDBY_EFI"         # vfat, at most 11 characters
+L_BOOT = "omv-standby-boot"   # ext4, at most 16 characters
+L_ROOT = "omv-standby"
+L_SWAP = "standby-swap"     # swap labels read back as 15 at most
+
+# The kernel parameter only the standby's GRUB passes.
+MARKER = "os_clone=standby"
+
+# Files written into the copy only. They are left out of the copy so a
+# main disk never gets them.
+STAMP = "/etc/os-clone/standby-stamp"
+ISSUE = "/etc/issue.d/os-clone-standby.issue"
+MOTD = "/etc/update-motd.d/99-os-clone-standby"
+GRUB_CFG = "/etc/default/grub.d/zz-os-clone-standby.cfg"
+OWN_FILES = (STAMP, ISSUE, MOTD, GRUB_CFG)
+
+ROOT_EXCLUDES = ("/dev/*", "/proc/*", "/sys/*", "/run/*", "/tmp/*",
+                 "/mnt/*", "/media/*", "/lost+found", "/swapfile",
+                 "/var/lib/os-clone/*") + OWN_FILES
+EXCLUDE_OK = re.compile(r"^/[A-Za-z0-9._@+%=,:/ -]*$")
+
+# Never write to a disk holding any of these.
+FOREIGN_FS = {"zfs_member", "linux_raid_member", "LVM2_member",
+              "crypto_LUKS", "bcache", "ceph", "ddf_raid_member",
+              "isw_raid_member"}
+
+MiB = 1024 * 1024
+GiB = 1024 * MiB
+
+
+class Stop(Exception):
+    """End the run with an exit status and a one-line message."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def say(*parts):
+    print(*parts, flush=True)
+
+
+def run(cmd, capture=False, input=None, ok=(0,), env=None):
+    """Run a command. Raise Stop(E_FAIL) when its exit status is not in ok."""
+    p = subprocess.run(cmd, input=input, text=True, env=env,
+                       stdout=subprocess.PIPE if capture else None,
+                       stderr=subprocess.PIPE if capture else None)
+    if p.returncode not in ok:
+        detail = (p.stderr or "").strip().splitlines()
+        raise Stop(E_FAIL, "%s failed (exit %d)%s" % (
+            shlex.join(cmd), p.returncode,
+            ": " + detail[-1] if detail else ""))
+    return p
+
+
+# --- Settings -------------------------------------------------------------
+
+def read_conf(path=CONF):
+    """KEY="value" lines; never executed."""
+    conf = {}
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        raise Stop(E_USAGE, "no settings file %s" % path)
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r'^([A-Z_][A-Z0-9_]*)=(?:"([^"]*)"|([^\s"#]*))\s*(#.*)?$',
+                     line)
+        if not m:
+            raise Stop(E_USAGE, "%s line %d is not KEY=\"value\"" % (path, n))
+        conf[m.group(1)] = m.group(2) if m.group(2) is not None \
+            else m.group(3)
+    return conf
+
+
+def settings(conf):
+    s = {
+        "boot_serial": conf.get("STANDBY_BOOT_SERIAL", "").strip(),
+        # STANDBY_SERIAL: the name in the first engine contract.
+        "root_serial": (conf.get("STANDBY_ROOT_SERIAL")
+                        or conf.get("STANDBY_SERIAL", "")).strip(),
+        "label": conf.get("NVRAM_LABEL", "OMV standby").strip(),
+        "nvram": conf.get("NVRAM", "yes").strip().lower() == "yes",
+        "excludes": conf.get("EXCLUDES_FILE", "/etc/os-clone/excludes"),
+        "mail": conf.get("MAIL_ON_FAILURE", "yes").strip().lower() == "yes",
+    }
+    try:
+        s["hold_days"] = float(conf.get("HOLD_AFTER_UPDATE_DAYS", "2"))
+    except ValueError:
+        raise Stop(E_USAGE, "HOLD_AFTER_UPDATE_DAYS must be a number")
+    if not s["root_serial"]:
+        raise Stop(E_USAGE, "set STANDBY_ROOT_SERIAL in %s" % CONF)
+    if s["boot_serial"] == s["root_serial"]:
+        raise Stop(E_USAGE, "STANDBY_BOOT_SERIAL and STANDBY_ROOT_SERIAL "
+                   "are the same disk")
+    if not s["label"] or len(s["label"]) > 64:
+        raise Stop(E_USAGE, "NVRAM_LABEL must be 1 to 64 characters")
+    return s
+
+
+def read_excludes(path):
+    out = []
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return out
+    for n, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not EXCLUDE_OK.match(line) or "/../" in line + "/" \
+                or line.rstrip("/") == "":
+            raise Stop(E_USAGE, "%s line %d: not an absolute folder: %s"
+                       % (path, n, line))
+        out.append(line.rstrip("/"))
+    return out
+
+
+# --- Disks ----------------------------------------------------------------
+
+LSBLK_COLS = "NAME,KNAME,PKNAME,TYPE,SIZE,SERIAL,FSTYPE,LABEL,UUID," \
+             "PARTUUID,PTTYPE,PTUUID,MOUNTPOINTS"
+
+
+def lsblk():
+    p = run(["lsblk", "-J", "-b", "-p", "-o", LSBLK_COLS], capture=True)
+    return loop_serials(parse_lsblk(p.stdout),
+                        os.environ.get("OS_CLONE_TEST_SERIALS", ""))
+
+
+def loop_serials(nodes, spec):
+    """For tests/integration.sh only: give loop devices a serial number so
+    they can stand in for disks. Real disks are never changed."""
+    for item in filter(None, spec.split(",")):
+        name, _, serial = item.partition("=")
+        n = nodes.get(name)
+        if n and n["type"] == "loop" and name.startswith("/dev/loop"):
+            n["type"], n["serial"] = "disk", serial
+    return nodes
+
+
+def parse_lsblk(text):
+    """Flat {path: node}; each node gets 'children' (paths) and 'disk'."""
+    nodes = {}
+
+    def walk(items, disk):
+        for d in items:
+            name = d["name"]
+            node = dict(d)
+            node["children"] = [c["name"] for c in d.get("children") or []]
+            node["disk"] = disk or name
+            node["serial"] = (d.get("serial") or "").strip()
+            node["mountpoints"] = [m for m in d.get("mountpoints") or []
+                                   if m]
+            node["size"] = int(d.get("size") or 0)
+            nodes.setdefault(name, node)
+            walk(d.get("children") or [], disk or name)
+
+    walk(json.loads(text).get("blockdevices", []), None)
+    return nodes
+
+
+def probe(nodes, disk_names):
+    """Read what each device holds from the device itself (blkid -p), not
+    from udev's cache, which can be missing or out of date. A device that
+    cannot be read stops the run."""
+    for d in disk_names:
+        for n in subtree(nodes, d):
+            p = subprocess.run(["blkid", "-p", "-o", "export", n["name"]],
+                               text=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+            if p.returncode == 2:           # nothing found
+                vals = {}
+            elif p.returncode == 0:
+                vals = dict(l.split("=", 1) for l in p.stdout.splitlines()
+                            if "=" in l)
+            else:                           # 8: more than one signature
+                raise Stop(E_TARGET, "cannot tell what %s holds (blkid "
+                           "exit %d)" % (n["name"], p.returncode))
+            n["fstype"] = vals.get("TYPE")
+            n["label"] = vals.get("LABEL")
+            n["uuid"] = vals.get("UUID")
+            if n["type"] == "disk":
+                n["pttype"] = vals.get("PTTYPE")
+                n["ptuuid"] = vals.get("PTUUID")
+            else:
+                n["partuuid"] = vals.get("PART_ENTRY_UUID")
+    return nodes
+
+
+def partnum(node):
+    """Partition number from sysfs (lsblk's PARTN is too new)."""
+    if "partn" in node:     # tests
+        return node["partn"]
+    kname = os.path.basename(node.get("kname") or node["name"])
+    try:
+        with open("/sys/class/block/%s/partition" % kname) as f:
+            return int(f.read())
+    except (OSError, ValueError):
+        return None
+
+
+def disks_with_serial(nodes, serial):
+    return [n for n in nodes.values()
+            if n["type"] == "disk" and n["serial"] == serial]
+
+
+def subtree(nodes, name):
+    out = [nodes[name]]
+    for c in nodes[name]["children"]:
+        out += subtree(nodes, c)
+    return out
+
+
+def holders(name):
+    try:
+        return os.listdir("/sys/class/block/%s/holders"
+                          % os.path.basename(name))
+    except OSError:
+        return []
+
+
+# --- The running system ---------------------------------------------------
+
+def mount_source(mountpoint):
+    p = run(["findmnt", "-n", "-v", "-o", "SOURCE,FSTYPE",
+             "--mountpoint", mountpoint], capture=True, ok=(0, 1))
+    parts = p.stdout.split()
+    return (parts[0], parts[1]) if len(parts) >= 2 else (None, None)
+
+
+def active_swaps():
+    p = run(["swapon", "--show=NAME,TYPE", "--noheadings", "--raw"],
+            capture=True, ok=(0, 1))
+    return [l.split()[0] for l in p.stdout.splitlines()
+            if l.split()[1:] == ["partition"]]
+
+
+def read_fstab(path):
+    """[(spec, mountpoint, fstype)] for the lines that matter."""
+    out = []
+    with open(path) as f:
+        for line in f:
+            f_ = line.split("#", 1)[0].split()
+            if len(f_) >= 3:
+                out.append((f_[0], f_[1], f_[2]))
+    return out
+
+
+def layout(nodes, mounts, swaps, fstab):
+    """Work out the main system's devices, or raise Stop(E_LAYOUT).
+
+    "single": /boot on /, the ESP on the same disk as /.
+    "split": the ESP and /boot (ext4) together on another device, usually
+    a USB stick.
+    mounts: {"/": (source, fstype), "/boot": ..., "/boot/efi": ...}
+    """
+    def part(mp, want_fs):
+        src, fs = mounts.get(mp, (None, None))
+        if not src:
+            raise Stop(E_LAYOUT, "%s is not mounted" % mp)
+        if fs != want_fs:
+            raise Stop(E_LAYOUT, "%s is %s, not %s" % (mp, fs, want_fs))
+        node = nodes.get(src)
+        if not node or node["type"] != "part" \
+                or nodes[node["disk"]]["type"] != "disk" \
+                or node.get("pkname") not in (None, node["disk"]):
+            raise Stop(E_LAYOUT, "%s is not on a plain disk partition "
+                       "(LVM, RAID and encryption are not handled)" % mp)
+        return node
+
+    root = part("/", "ext4")
+    esp = part("/boot/efi", "vfat")
+    if mounts.get("/boot", (None, None))[0]:
+        boot = part("/boot", "ext4")
+        if boot["disk"] != esp["disk"]:
+            raise Stop(E_LAYOUT, "/boot and /boot/efi are on different disks")
+        if boot["disk"] == root["disk"]:
+            raise Stop(E_LAYOUT, "/boot is a separate partition on the system "
+                       "disk; that layout is not handled")
+        kind = "split"
+    else:
+        boot = None
+        if esp["disk"] != root["disk"]:
+            raise Stop(E_LAYOUT, "the ESP is on another disk than /, without "
+                       "/boot beside it; that layout is not handled")
+        kind = "single"
+    disks = [root["disk"]] + ([boot["disk"]] if boot else [])
+    for d in disks:
+        if not nodes[d]["serial"]:
+            raise Stop(E_LAYOUT, "%s has no serial number" % d)
+
+    swap = None
+    for sw in swaps:
+        n = nodes.get(sw)
+        if n and n["disk"] == root["disk"]:
+            swap = n
+            break
+
+    by_mp = {mp: spec for spec, mp, _ in fstab}
+    for mp in ("/", "/boot/efi") + (("/boot",) if boot else ()):
+        spec = by_mp.get(mp, "")
+        if not re.match(r"^(UUID|PARTUUID|LABEL)=", spec):
+            raise Stop(E_LAYOUT, "/etc/fstab names %s by %r; it must use "
+                       "UUID=, PARTUUID= or LABEL=" % (mp, spec or "nothing"))
+    return {"kind": kind, "root": root, "boot": boot, "esp": esp,
+            "swap": swap, "root_disk": nodes[root["disk"]],
+            "boot_disk": nodes[boot["disk"]] if boot else None}
+
+
+def running_disks(main):
+    return [d for d in (main["root_disk"], main["boot_disk"]) if d]
+
+
+def booted_from_standby(main, s, cmdline):
+    if MARKER in cmdline.split():
+        return True
+    if main["root_disk"]["serial"] == s["root_serial"]:
+        return True
+    return bool(main["boot_disk"] and s["boot_serial"]
+                and main["boot_disk"]["serial"] == s["boot_serial"])
+
+
+# --- The standby disks ----------------------------------------------------
+
+def classify(nodes, name, kind):
+    """'empty', 'copy' or a reason to refuse.
+
+    kind: 'boot' (split: the stick), 'root' (split: the disk for /) or
+    'single' (single: one disk with the ESP, swap and /)."""
+    tree = subtree(nodes, name)
+    disk = tree[0]
+    for n in tree:
+        if n["mountpoints"]:
+            return "%s is in use (%s)" % (n["name"],
+                                          ", ".join(n["mountpoints"]))
+        if (n.get("fstype") or "") in FOREIGN_FS:
+            return "%s is a %s" % (n["name"], n["fstype"])
+        if holders(n["name"]):
+            return "%s is held by %s" % (n["name"],
+                                         ", ".join(holders(n["name"])))
+    parts = [nodes[c] for c in disk["children"]]
+    if not parts and not disk.get("fstype") and not disk.get("pttype"):
+        return "empty"
+    if kind == "boot":
+        want = {1: ("vfat", L_ESP), 2: ("ext4", L_BOOT)}
+        if disk.get("pttype") == "dos" and len(parts) == 2 and all(
+                want.get(partnum(p)) == (p.get("fstype"), p.get("label"))
+                for p in parts):
+            return "copy"
+    else:
+        labels = sorted((p.get("fstype") or "", p.get("label") or "")
+                        for p in parts)
+        base = [("ext4", L_ROOT)] + ([("vfat", L_ESP)] if kind == "single"
+                                     else [])
+        if disk.get("pttype") == "gpt" and labels in (
+                sorted(base), sorted(base + [("swap", L_SWAP)])):
+            return "copy"
+    return ("%s holds something other than an earlier copy: wipe it first "
+            "if you are sure it is not needed" % name)
+
+
+def find_target(nodes, serial, main, what):
+    found = disks_with_serial(nodes, serial)
+    if not found:
+        raise Stop(E_MISSING, "the standby %s (%s) is not connected"
+                   % (what, serial))
+    if len(found) > 1:
+        raise Stop(E_TARGET, "more than one disk has the serial %s" % serial)
+    disk = found[0]
+    if disk["name"] in [d["name"] for d in running_disks(main)]:
+        raise Stop(E_TARGET, "the standby %s %s is a disk the system is "
+                   "running from" % (what, serial))
+    return disk
+
+
+def by_label(nodes, disk, fstype, label):
+    for c in nodes[disk["name"]]["children"]:
+        n = nodes[c]
+        if n.get("fstype") == fstype and n.get("label") == label:
+            return n
+    return None
+
+
+def used_bytes(path):
+    st = os.statvfs(path)
+    return (st.f_blocks - st.f_bfree) * st.f_frsize
+
+
+def check_sizes(main, nodes, boot_disk, root_disk, states, used):
+    """Raise Stop(E_TARGET) if the standby cannot hold the system."""
+    need_root = int(used["/"] * 1.1) + GiB
+    swap = main["swap"]["size"] if main["swap"] else 0
+    if main["kind"] == "split":
+        if states["boot"] == "empty":
+            need = main["esp"]["size"] + main["boot"]["size"] + 2 * MiB
+            if boot_disk["size"] < need:
+                raise Stop(E_TARGET, "the standby stick is too small: %d MiB "
+                           "needed" % (need // MiB))
+        else:
+            esp = by_label(nodes, boot_disk, "vfat", L_ESP)
+            boot = by_label(nodes, boot_disk, "ext4", L_BOOT)
+            if esp["size"] < used["/boot/efi"] + MiB \
+                    or boot["size"] < used["/boot"] + 16 * MiB:
+                raise Stop(E_TARGET, "the standby stick's partitions are too "
+                           "small for /boot or the ESP")
+    esp_size = main["esp"]["size"] if main["kind"] == "single" else 0
+    if states["root"] == "empty":
+        if root_disk["size"] < need_root + swap + esp_size + 2 * MiB:
+            raise Stop(E_TARGET, "the standby disk is too small: %d GiB "
+                       "needed" % ((need_root + swap + esp_size) // GiB + 1))
+    else:
+        root = by_label(nodes, root_disk, "ext4", L_ROOT)
+        if root["size"] < need_root:
+            raise Stop(E_TARGET, "the standby's root partition is too small: "
+                       "%d GiB needed" % (need_root // GiB + 1))
+        if esp_size:
+            esp = by_label(nodes, root_disk, "vfat", L_ESP)
+            if esp["size"] < used["/boot/efi"] + MiB:
+                raise Stop(E_TARGET, "the standby's ESP is too small")
+
+
+# --- Changing the copy's identity -----------------------------------------
+
+def identity_map(main, standby):
+    """{old: new} for UUID, PARTUUID and LABEL of each mapped partition."""
+    pairs = [("root", "root"), ("esp", "esp")]
+    if main["boot"] and standby.get("boot"):
+        pairs.append(("boot", "boot"))
+    if main["swap"] and standby.get("swap"):
+        pairs.append(("swap", "swap"))
+    m = {}
+    for a, b in pairs:
+        old, new = main[a], standby[b]
+        for key in ("uuid", "partuuid", "label"):
+            if old.get(key) and new.get(key):
+                m[(key, old[key])] = new[key]
+    return m
+
+
+def rewrite_fstab(text, idmap, main_ids):
+    """Point fstab at the standby. Lines naming a main-disk device that has
+    no standby counterpart are commented out."""
+    keyname = {"UUID": "uuid", "PARTUUID": "partuuid", "LABEL": "label"}
+    out = []
+    for line in text.splitlines(keepends=True):
+        body = line.split("#", 1)[0].split()
+        if not body:
+            out.append(line)
+            continue
+        m = re.match(r"^(UUID|PARTUUID|LABEL)=(.*)$", body[0])
+        if m:
+            k = (keyname[m.group(1)], m.group(2))
+            if k in idmap:
+                new = "%s=%s" % (m.group(1), idmap[k])
+                line = line.replace(body[0], new, 1)
+            elif k in main_ids:
+                line = "# os-clone: no standby device for this line: " + line
+        out.append(line)
+    return "".join(out)
+
+
+def id_pattern(value):
+    """value as a whole word: not part of a longer UUID or name."""
+    return re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(value))
+
+
+def replace_ids(text, idmap):
+    """Bare UUIDs in resume and GRUB settings."""
+    for (key, old), new in idmap.items():
+        if key == "uuid":
+            text = id_pattern(old).sub(new, text)
+    return text
+
+
+def main_ids(main, nodes):
+    """Every identifier of a partition on the main disks."""
+    ids = set()
+    for d in running_disks(main):
+        for n in subtree(nodes, d["name"])[1:]:
+            for key in ("uuid", "partuuid", "label"):
+                if n.get(key):
+                    ids.add((key, n[key]))
+    return ids
+
+
+def check_fstab(text, standby):
+    """Problems with the copy's fstab, as a list of sentences."""
+    want = {"/": standby["root"], "/boot/efi": standby["esp"]}
+    if standby.get("boot"):
+        want["/boot"] = standby["boot"]
+    keyname = {"UUID": "uuid", "PARTUUID": "partuuid", "LABEL": "label"}
+    seen, problems = {}, []
+    for line in text.splitlines():
+        f = line.split("#", 1)[0].split()
+        if len(f) >= 2:
+            seen[f[1]] = f[0]
+    for mp, node in want.items():
+        spec = seen.get(mp, "")
+        m = re.match(r"^(UUID|PARTUUID|LABEL)=(.*)$", spec)
+        if not m or node.get(keyname[m.group(1)]) != m.group(2):
+            problems.append("fstab on the copy does not mount %s from the "
+                            "standby (%s)" % (mp, spec or "missing"))
+    return problems
+
+
+# --- Boot entries ---------------------------------------------------------
+
+def parse_efibootmgr(text):
+    """{'current': '0000', 'order': [...], 'entries': {num: (label, path)}}"""
+    out = {"current": None, "order": [], "entries": {}}
+    for line in text.splitlines():
+        if line.startswith("BootCurrent:"):
+            out["current"] = line.split(":", 1)[1].strip().upper()
+        elif line.startswith("BootOrder:"):
+            out["order"] = [x.strip().upper() for x in
+                            line.split(":", 1)[1].split(",") if x.strip()]
+        else:
+            m = re.match(r"^Boot([0-9A-Fa-f]{4})\*?\s(.*)$", line)
+            if m:
+                rest = m.group(2)
+                label, _, path = rest.partition("\t")
+                out["entries"][m.group(1).upper()] = (label.strip(),
+                                                      path.strip())
+    return out
+
+
+def new_order(order, current, new):
+    """Put new right after the entry the system started from."""
+    order = [x for x in order if x != new]
+    i = order.index(current) + 1 if current in order else min(1, len(order))
+    return order[:i] + [new] + order[i:]
+
+
+def entry_disk_signature(path):
+    m = re.search(r"HD\(\d+,MBR,0x([0-9A-Fa-f]+)", path)
+    return int(m.group(1), 16) if m else None
+
+
+def entry_points_at(path, disk, esp):
+    """True when a boot entry's device path is this ESP: by the MBR disk
+    signature, or by the GPT partition's unique id."""
+    m = re.search(r"HD\(\d+,GPT,([0-9A-Fa-f-]{36})", path)
+    if m:
+        return m.group(1).lower() == (esp.get("partuuid") or "").lower()
+    sig = entry_disk_signature(path)
+    return sig is not None and sig == int(disk.get("ptuuid") or "0", 16)
+
+
+# --- Status ---------------------------------------------------------------
+
+def read_status():
+    try:
+        with open(STATUS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_status(st):
+    os.makedirs(os.path.dirname(STATUS), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STATUS), prefix=".status")
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS)
+
+
+def apt_identity():
+    """pid:starttime of the apt process that runs this hook, or None."""
+    pid = os.getppid()
+    for _ in range(8):
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                stat = f.read()
+        except OSError:
+            return None
+        comm = stat[stat.index("(") + 1:stat.rindex(")")]
+        fields = stat[stat.rindex(")") + 2:].split()
+        if comm.startswith("apt") or comm in ("unattended-upgr",
+                                              "packagekitd", "aptitude"):
+            return "%d:%s" % (pid, fields[19])
+        pid = int(fields[1])
+        if pid <= 1:
+            return None
+    return None
+
+
+def mail_root(subject, body):
+    sendmail = "/usr/sbin/sendmail"
+    if not os.access(sendmail, os.X_OK):
+        return
+    host = os.uname().nodename
+    msg = "To: root\nSubject: [%s] %s\n\n%s\n" % (host, subject, body)
+    subprocess.run([sendmail, "-t"], input=msg, text=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# --- The copy -------------------------------------------------------------
+
+class Mounts:
+    def __init__(self):
+        self.stack = []
+
+    def mount(self, args, where):
+        os.makedirs(where, exist_ok=True)
+        run(["mount"] + args + [where])
+        self.stack.append(where)
+
+    def release(self):
+        ok = True
+        while self.stack:
+            where = self.stack.pop()
+            if subprocess.run(["umount", where]).returncode != 0:
+                ok = subprocess.run(["umount", "-l", where]).returncode == 0 \
+                    and ok
+        return ok
+
+
+def settle():
+    run(["udevadm", "settle"], ok=(0, 1))
+
+
+def partition_stick(disk, main):
+    esp_s = main["esp"]["size"] // 512
+    boot_s = main["boot"]["size"] // 512
+    script = ("label: dos\nlabel-id: 0x%08x\n"
+              "size=%d, type=ef\nsize=%d, type=83\n"
+              % (int.from_bytes(os.urandom(4), "big") | 1, esp_s, boot_s))
+    run(["sfdisk", "--quiet", "--wipe", "always", "--wipe-partitions",
+         "always", disk["name"]], input=script)
+    settle()
+
+
+def partition_disk(disk, main):
+    """GPT: the ESP first on a single-layout standby, then swap, then /."""
+    lines = ["label: gpt"]
+    if main["kind"] == "single":
+        lines.append("size=%d, type=U" % (main["esp"]["size"] // 512))
+    if main["swap"]:
+        lines.append("size=%d, type=S" % (main["swap"]["size"] // 512))
+    lines.append("type=L")
+    run(["sfdisk", "--quiet", "--wipe", "always", "--wipe-partitions",
+         "always", disk["name"]], input="\n".join(lines) + "\n")
+    settle()
+
+
+def parts_by_number(nodes, disk):
+    return {partnum(nodes[c]): nodes[c] for c in nodes[disk["name"]]["children"]}
+
+
+def rsync(args, src, dst):
+    p = subprocess.run(["rsync"] + args + ["--stats", src, dst],
+                       text=True, stdout=subprocess.PIPE)
+    if p.returncode not in (0, 24):     # 24: files vanished while copying
+        raise Stop(E_FAIL, "copying %s failed (rsync exit %d)"
+                   % (src, p.returncode))
+    m = re.search(r"Total transferred file size: ([\d,.]+)", p.stdout)
+    return int(re.sub(r"[,.]", "", m.group(1))) if m else 0
+
+
+def chroot(cmd):
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
+           "HOME": "/root", "DEBIAN_FRONTEND": "noninteractive"}
+    p = subprocess.run(["chroot", TARGET] + cmd, env=env, text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if p.returncode != 0:
+        say(p.stdout.rstrip())
+        raise Stop(E_FAIL, "%s on the copy failed (exit %d)"
+                   % (cmd[0], p.returncode))
+
+
+def write_file(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
+def fix_copy(main, standby, nodes, when):
+    """Make the copy start from the standby disks, by their own UUIDs."""
+    idmap = identity_map(main, standby)
+    ids = main_ids(main, nodes)
+    t = TARGET
+    with open(t + "/etc/fstab") as f:
+        fstab = rewrite_fstab(f.read(), idmap, ids)
+    problems = check_fstab(fstab, standby)
+    if problems:
+        raise Stop(E_FAIL, problems[0])
+    write_file(t + "/etc/fstab", fstab)
+
+    others = [t + "/etc/initramfs-tools/conf.d/resume", t + "/etc/default/grub"]
+    gd = t + "/etc/default/grub.d"
+    if os.path.isdir(gd):
+        others += [os.path.join(gd, n) for n in sorted(os.listdir(gd))
+                   if n.endswith(".cfg")]
+    for path in others:
+        if os.path.isfile(path):
+            with open(path) as f:
+                old = f.read()
+            new = replace_ids(old, idmap)
+            if new != old:
+                write_file(path, new, os.stat(path).st_mode & 0o7777)
+
+    stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(when))
+    write_file(t + STAMP, "cloned=%d\ncloned_at=%s\nfrom=%s\nfrom_boot=%s\n"
+               % (when, stamp, main["root_disk"]["serial"],
+                  (main["boot_disk"] or {}).get("serial") or ""))
+    write_file(t + ISSUE, "STANDBY CLONE from %s\n\n" % stamp)
+    write_file(t + MOTD, "#!/bin/sh\necho\necho 'STANDBY CLONE from %s. "
+               "Nothing copies itself while running from here.'\necho\n"
+               % stamp, 0o755)
+    write_file(t + GRUB_CFG,
+               "# Written by os-clone on the standby copy only.\n"
+               "GRUB_DISTRIBUTOR=\"OMV standby\"\n"
+               "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT %s\"\n"
+               % MARKER)
+
+
+def ensure_uuid_links(standby):
+    """GRUB writes root=UUID=... only when /dev/disk/by-uuid/<uuid> exists
+    (else it falls back to a device name, which changes between starts).
+    Ask udev for the links; make any that are still missing."""
+    keys = [k for k in ("root", "boot", "esp") if standby.get(k)]
+    devs = [standby[k]["name"] for k in keys]
+    subprocess.run(["udevadm", "trigger", "--action=change", "--settle"]
+                   + devs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.makedirs("/dev/disk/by-uuid", exist_ok=True)
+    for k in keys:
+        link = "/dev/disk/by-uuid/" + standby[k]["uuid"]
+        if not os.path.exists(link):
+            os.symlink(os.path.relpath(standby[k]["name"],
+                                       "/dev/disk/by-uuid"), link)
+
+
+def install_grub(mounts, standby):
+    ensure_uuid_links(standby)
+    for src in ("/dev", "/dev/pts", "/proc", "/sys", "/run/udev"):
+        if os.path.isdir(src):
+            mounts.mount(["--bind", src], TARGET + src)
+    chroot(["grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi",
+            "--bootloader-id=debian", "--force-extra-removable", "--no-nvram"])
+    chroot(["update-grub"])
+    with open(TARGET + "/boot/grub/grub.cfg") as f:
+        cfg = f.read()
+    return cfg
+
+
+def verify_copy(main, standby, grub_cfg, fstab_text):
+    problems = check_fstab(fstab_text, standby)
+    if not id_pattern(standby["root"]["uuid"]).search(grub_cfg):
+        problems.append("grub.cfg on the copy does not start the standby's /")
+    for key in ("root", "boot"):
+        if main[key] and main[key]["uuid"] and \
+                id_pattern(main[key]["uuid"]).search(grub_cfg):
+            problems.append("grub.cfg on the copy still names the main %s"
+                            % ("/" if key == "root" else "/boot"))
+    if MARKER not in grub_cfg:
+        problems.append("grub.cfg on the copy lacks the %s marker" % MARKER)
+    for rel in ("/boot/efi/EFI/BOOT/BOOTX64.EFI",
+                "/boot/efi/EFI/debian/grubx64.efi"):
+        if not os.path.isfile(TARGET + rel):
+            problems.append("%s is missing on the standby" % rel)
+    return problems
+
+
+def ensure_entry(s, esp_disk, esp):
+    """Create the named boot entry once, after the one we started from."""
+    info = parse_efibootmgr(run(["efibootmgr", "-v"], capture=True).stdout)
+    mine = [n for n, (label, _) in info["entries"].items()
+            if label == s["label"]]
+    if mine:
+        warnings = []
+        for n in mine:
+            if not entry_points_at(info["entries"][n][1], esp_disk, esp):
+                warnings.append("boot entry %s %r does not point at the "
+                                "standby's ESP" % (n, s["label"]))
+        return warnings, None
+    run(["efibootmgr", "-q", "-c", "-d", esp_disk["name"], "-p", "1",
+         "-L", s["label"], "-l", "\\EFI\\debian\\grubx64.efi"])
+    after = parse_efibootmgr(run(["efibootmgr", "-v"], capture=True).stdout)
+    new = [n for n, (label, _) in after["entries"].items()
+           if label == s["label"]]
+    if len(new) != 1:
+        return ["could not find the new boot entry %r" % s["label"]], None
+    order = new_order(after["order"], info["current"], new[0])
+    run(["efibootmgr", "-q", "-o", ",".join(order)])
+    return [], new[0]
+
+
+def discover(s, st):
+    """The main system and the standby devices, checked; or Stop."""
+    nodes = lsblk()
+    mounts = {mp: mount_source(mp) for mp in ("/", "/boot", "/boot/efi")}
+    main = layout(nodes, mounts, active_swaps(), read_fstab("/etc/fstab"))
+    st["booted_from"] = main["root_disk"]["serial"]
+    with open("/proc/cmdline") as f:
+        cmdline = f.read()
+    if booted_from_standby(main, s, cmdline):
+        raise Stop(E_STANDBY, "running from the standby: nothing is copied")
+    split = main["kind"] == "split"
+    if split and not s["boot_serial"]:
+        raise Stop(E_USAGE, "this system starts from a separate stick: set "
+                   "STANDBY_BOOT_SERIAL (the standby stick) in %s" % CONF)
+    boot_disk = find_target(nodes, s["boot_serial"], main, "stick") \
+        if split else None
+    root_disk = find_target(nodes, s["root_serial"], main, "disk")
+    probe(nodes, [d["name"] for d in running_disks(main)]
+          + [d["name"] for d in (boot_disk, root_disk) if d])
+    states = {"root": classify(nodes, root_disk["name"],
+                               "root" if split else "single")}
+    if split:
+        states["boot"] = classify(nodes, boot_disk["name"], "boot")
+    return nodes, main, boot_disk, root_disk, states
+
+
+def standby_parts(nodes, main, boot_disk, root_disk):
+    esp_disk = boot_disk if main["kind"] == "split" else root_disk
+    sb = {"root": by_label(nodes, root_disk, "ext4", L_ROOT),
+          "swap": by_label(nodes, root_disk, "swap", L_SWAP),
+          "esp": by_label(nodes, esp_disk, "vfat", L_ESP),
+          "boot": by_label(nodes, boot_disk, "ext4", L_BOOT)
+          if boot_disk else None}
+    need = ["root", "esp"] + (["boot"] if boot_disk else [])
+    if not all(sb[k] and sb[k].get("uuid") for k in need):
+        raise Stop(E_FAIL, "the standby's partitions were not found")
+    return sb, esp_disk
+
+
+def started_since_copy(root):
+    """When the standby mounted at root was started since the last copy
+    (epoch, or 0 if unknown), or None if it was not."""
+    path = root + STARTED
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path) as f:
+            return int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def clone(s, trigger, dry_run, st, overwrite_started=False):
+    nodes, main, boot_disk, root_disk, states = discover(s, st)
+    split = main["kind"] == "split"
+
+    now = int(time.time())
+    if trigger == "timer" and s["hold_days"] > 0:
+        last_apt = st.get("last_apt_clone") or 0
+        if last_apt and last_apt == st.get("last_clone") \
+                and now - last_apt < s["hold_days"] * 86400:
+            raise Stop(E_SKIP, "kept the copy made before the update of %s "
+                       "(HOLD_AFTER_UPDATE_DAYS=%g)" % (
+                           time.strftime("%Y-%m-%d %H:%M",
+                                         time.localtime(last_apt)),
+                           s["hold_days"]))
+    if trigger != "apt" and not dry_run:
+        # Never copy a half-upgraded system: hold dpkg's front-end lock
+        # for the whole copy (apt holds it already when it runs the hook).
+        dpkg_lock = open(DPKG_LOCK, "a")
+        try:
+            fcntl.lockf(dpkg_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            dpkg_lock.close()
+            raise Stop(E_BUSY, "apt or dpkg is running; try again later")
+        st["_dpkg_lock"] = dpkg_lock
+    apt_id = apt_identity() if trigger == "apt" else None
+    if apt_id:
+        try:
+            with open(APT_MARK) as f:
+                if f.read().strip() == apt_id:
+                    raise Stop(E_SKIP, "already copied in this apt run")
+        except FileNotFoundError:
+            pass
+
+    for v in states.values():
+        if v not in ("empty", "copy"):
+            raise Stop(E_TARGET, v)
+    mps = ("/", "/boot/efi") + (("/boot",) if split else ())
+    used = {mp: used_bytes(mp) for mp in mps}
+    check_sizes(main, nodes, boot_disk, root_disk, states, used)
+    excludes = read_excludes(s["excludes"])
+
+    if split:
+        say("System: / on %s (%s), /boot and ESP on %s (%s)" % (
+            main["root_disk"]["name"], main["root_disk"]["serial"],
+            main["boot_disk"]["name"], main["boot_disk"]["serial"]))
+        say("Standby: / on %s (%s, %s), /boot and ESP on %s (%s, %s)" % (
+            root_disk["name"], root_disk["serial"], states["root"],
+            boot_disk["name"], boot_disk["serial"], states["boot"]))
+    else:
+        say("System: / and ESP on %s (%s)" % (main["root_disk"]["name"],
+                                              main["root_disk"]["serial"]))
+        say("Standby: %s (%s, %s)" % (root_disk["name"], root_disk["serial"],
+                                      states["root"]))
+    if dry_run:
+        for what, d in (("stick", boot_disk), ("disk", root_disk)):
+            if d and states["boot" if d is boot_disk else "root"] == "empty":
+                say("Would partition and format the standby %s %s"
+                    % (what, d["name"]))
+        say("Would copy / (%.1f GiB used)%s and the ESP, then set up GRUB "
+            "on the copy" % (used["/"] / GiB, ", /boot" if split else ""))
+        if s["nvram"]:
+            say("Would create the boot entry %r if it is missing" % s["label"])
+        if excludes:
+            say("Leaves out: " + ", ".join(excludes))
+        return 0, "dry run"
+
+    st["standby"] = root_disk["serial"]
+    st["standby_boot"] = boot_disk["serial"] if boot_disk else ""
+    if split and states["boot"] == "empty":
+        say("Preparing the standby stick %s" % boot_disk["name"])
+        partition_stick(boot_disk, main)
+        p = parts_by_number(lsblk(), boot_disk)
+        if set(p) != {1, 2}:
+            raise Stop(E_FAIL, "the new partitions on %s did not appear"
+                       % boot_disk["name"])
+        run(["mkfs.vfat", "-F", "32", "-n", L_ESP, p[1]["name"]], capture=True)
+        run(["mkfs.ext4", "-q", "-F", "-L", L_BOOT, p[2]["name"]])
+    if states["root"] == "empty":
+        say("Preparing the standby disk %s" % root_disk["name"])
+        partition_disk(root_disk, main)
+        p = parts_by_number(lsblk(), root_disk)
+        layout_ = ([("vfat", L_ESP)] if not split else []) + \
+            ([("swap", L_SWAP)] if main["swap"] else []) + [("ext4", L_ROOT)]
+        if set(p) != set(range(1, len(layout_) + 1)):
+            raise Stop(E_FAIL, "the new partitions on %s did not appear"
+                       % root_disk["name"])
+        for n, (fs, label) in enumerate(layout_, 1):
+            if fs == "vfat":
+                run(["mkfs.vfat", "-F", "32", "-n", label, p[n]["name"]],
+                    capture=True)
+            elif fs == "swap":
+                run(["mkswap", "-L", label, p[n]["name"]], capture=True)
+            else:
+                run(["mkfs.ext4", "-q", "-F", "-L", label, p[n]["name"]])
+    settle()
+    nodes = probe(lsblk(), [d["name"] for d in (boot_disk, root_disk) if d])
+    standby, esp_disk = standby_parts(nodes, main, boot_disk, root_disk)
+
+    m = Mounts()
+    copied = 0
+    try:
+        for stale in (TARGET, SOURCE):
+            if os.path.ismount(stale):
+                run(["umount", "-R", stale])
+        m.mount(["--bind", "/"], SOURCE)
+        run(["mount", "--make-private", SOURCE])
+        run(["mount", "-o", "remount,bind,ro", SOURCE])
+        m.mount([standby["root"]["name"]], TARGET)
+        started = started_since_copy(TARGET)
+        if started is not None and not overwrite_started:
+            raise Stop(E_STARTED, "the standby was started%s since the last "
+                       "copy and may hold work done on it, so nothing was "
+                       "copied. Copies stay paused until they are resumed" % (
+                           time.strftime(" on %Y-%m-%d %H:%M",
+                                         time.localtime(started))
+                           if started else ""))
+        say("Copying / to %s" % standby["root"]["name"])
+        ex = []
+        for e in ROOT_EXCLUDES + tuple(excludes):
+            ex += ["--exclude", e]
+        copied += rsync(["-aAXHx", "--numeric-ids", "--delete"] + ex,
+                        SOURCE + "/", TARGET + "/")
+        if split:
+            m.mount([standby["boot"]["name"]], TARGET + "/boot")
+            say("Copying /boot to %s" % standby["boot"]["name"])
+            copied += rsync(["-aAXHx", "--numeric-ids", "--delete"],
+                            "/boot/", TARGET + "/boot/")
+        m.mount([standby["esp"]["name"]], TARGET + "/boot/efi")
+        say("Copying the ESP to %s" % standby["esp"]["name"])
+        copied += rsync(["-rtx", "--delete", "--modify-window=2"],
+                        "/boot/efi/", TARGET + "/boot/efi/")
+        say("Pointing the copy at the standby")
+        fix_copy(main, standby, nodes, now)
+        say("Setting up GRUB on the standby")
+        grub_cfg = install_grub(m, standby)
+        with open(TARGET + "/etc/fstab") as f:
+            problems = verify_copy(main, standby, grub_cfg, f.read())
+        if problems:
+            raise Stop(E_FAIL, problems[0])
+        if started is not None:
+            os.remove(TARGET + STARTED)     # overwritten, as asked
+    finally:
+        released = m.release()
+        subprocess.run(["sync"])
+    if not released:
+        raise Stop(E_FAIL, "could not unmount the standby under %s" % TARGET)
+
+    warnings = []
+    if s["nvram"]:
+        try:
+            warnings, created = ensure_entry(s, nodes[esp_disk["name"]],
+                                             standby["esp"])
+        except Stop as e:       # the copy itself is good
+            warnings, created = ["boot entry: " + e.message], None
+        if created:
+            say("Created boot entry Boot%s %r after the current one"
+                % (created, s["label"]))
+    st["bytes"] = copied
+    st["last_clone"] = int(time.time())
+    if trigger == "apt":
+        st["last_apt_clone"] = st["last_clone"]
+        if apt_id:
+            write_file(APT_MARK, apt_id + "\n")
+    msg = "Copied %.1f GiB to %s" % (copied / GiB, root_disk["serial"])
+    if boot_disk:
+        msg += " and %s" % boot_disk["serial"]
+    for w in warnings:
+        say("Warning: " + w)
+    if warnings:
+        msg += "; " + warnings[0]
+    return 0, msg
+
+
+def check(s, st):
+    """Mount the standby read-only and check what a start from it needs."""
+    nodes, main, boot_disk, root_disk, states = discover(s, st)
+    for kind, state in states.items():
+        if state != "copy":
+            raise Stop(E_CHECK, "the standby %s holds no copy (%s)" % (
+                "stick" if kind == "boot" else "disk", state))
+    standby, esp_disk = standby_parts(nodes, main, boot_disk, root_disk)
+    m = Mounts()
+    stamp = {}
+    try:
+        if os.path.ismount(TARGET):
+            raise Stop(E_BUSY, "%s is already mounted" % TARGET)
+        m.mount(["-o", "ro", standby["root"]["name"]], TARGET)
+        if standby["boot"]:
+            m.mount(["-o", "ro", standby["boot"]["name"]], TARGET + "/boot")
+        m.mount(["-o", "ro", standby["esp"]["name"]], TARGET + "/boot/efi")
+        with open(TARGET + "/etc/fstab") as f:
+            fstab = f.read()
+        try:
+            with open(TARGET + "/boot/grub/grub.cfg") as f:
+                grub_cfg = f.read()
+        except OSError:
+            grub_cfg = ""
+        problems = verify_copy(main, standby, grub_cfg, fstab)
+        try:
+            with open(TARGET + STAMP) as f:
+                stamp = dict(l.split("=", 1) for l in f.read().splitlines()
+                             if "=" in l)
+        except OSError:
+            problems.append("the copy has no stamp")
+    finally:
+        m.release()
+    if s["nvram"]:
+        info = parse_efibootmgr(run(["efibootmgr", "-v"],
+                                    capture=True).stdout)
+        hits = [n for n, (l, p) in info["entries"].items()
+                if l == s["label"] and entry_points_at(
+                    p, nodes[esp_disk["name"]], standby["esp"])]
+        if not hits:
+            problems.append("no boot entry %r for the standby" % s["label"])
+        elif not set(hits) & set(info["order"]):
+            problems.append("the boot entry %r is not in the boot order"
+                            % s["label"])
+    for p in problems:
+        say("Problem: " + p)
+    if problems:
+        raise Stop(E_CHECK, problems[0])
+    return 0, "The standby looks startable (copy from %s)" % stamp.get(
+        "cloned_at", "?")
+
+
+# --- Entry points ---------------------------------------------------------
+
+def apt_hook():
+    """DPkg::Pre-Invoke. Exit 0 lets apt go ahead."""
+    if os.environ.get("OS_CLONE_SKIP") == "1":
+        say("os-clone: OS_CLONE_SKIP=1, no copy before this update")
+        return 0
+    rc = subprocess.run([os.path.abspath(sys.argv[0]), "--trigger",
+                         "apt"]).returncode
+    if rc in (E_OK, E_STANDBY, E_SKIP, E_STARTED):
+        return 0
+    say("os-clone: the copy before this update failed (exit %d), so the "
+        "update stops. To update without a copy: OS_CLONE_SKIP=1 apt-get ..."
+        % rc)
+    return rc
+
+
+def is_standby():
+    s = settings(read_conf())
+    nodes = lsblk()
+    mounts = {mp: mount_source(mp) for mp in ("/", "/boot", "/boot/efi")}
+    with open("/proc/cmdline") as f:
+        cmdline = f.read()
+    if MARKER in cmdline.split():
+        return 0
+    try:
+        main = layout(nodes, mounts, active_swaps(), read_fstab("/etc/fstab"))
+    except Stop:
+        return 1
+    return 0 if booted_from_standby(main, s, cmdline) else 1
+
+
+def on_signal(signum, _frame):
+    raise Stop(E_FAIL, "stopped by signal %d" % signum)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="os-clone", description=__doc__,
+                                 formatter_class=argparse.RawTextHelpFormatter)
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--trigger", choices=("manual", "timer", "apt"))
+    g.add_argument("--check", action="store_true")
+    g.add_argument("--apt-hook", action="store_true")
+    g.add_argument("--booted-from-standby", action="store_true")
+    g.add_argument("--version", action="version", version=VERSION)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--overwrite-started", action="store_true",
+                    help="copy even if the standby was started since the "
+                    "last copy")
+    a = ap.parse_args(argv)
+    if not (a.trigger or a.check or a.apt_hook or a.booted_from_standby
+            or a.dry_run):
+        ap.error("give --trigger, --check, --dry-run, --apt-hook or "
+                 "--booted-from-standby")
+
+    if os.geteuid() != 0:
+        say("os-clone must run as root")
+        return E_USAGE
+    if a.apt_hook:
+        return apt_hook()
+    if a.booted_from_standby:
+        try:
+            return is_standby()
+        except Stop as e:
+            say(e.message)
+            return E_USAGE
+    if a.dry_run and not a.trigger:
+        a.trigger = "manual"
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+    prev = read_status()
+    st = {"mode": "check" if a.check else "clone",
+          "trigger": a.trigger or "", "started": int(time.time()),
+          "finished": 0, "exit": 0, "result": "", "message": "",
+          "bytes": 0, "booted_from": "", "standby": "",
+          "standby_boot": "", "last_clone": prev.get("last_clone"),
+          "last_apt_clone": prev.get("last_apt_clone")}
+    lockf = None
+    try:
+        s = settings(read_conf())
+        st["standby"], st["standby_boot"] = s["root_serial"], s["boot_serial"]
+        lockf = open(LOCK, "a")
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop(E_BUSY, "another os-clone run is in progress")
+        if a.check:
+            code, msg = check(s, st)
+        else:
+            code, msg = clone(s, a.trigger, a.dry_run, st,
+                              a.overwrite_started)
+    except Stop as e:
+        code, msg = e.code, e.message
+    except KeyboardInterrupt:
+        code, msg = E_FAIL, "interrupted"
+    except Exception as e:      # report, never leave a run unrecorded
+        code, msg = E_FAIL, "unexpected error: %s: %s" % (type(e).__name__, e)
+    say(msg)
+    held = st.pop("_dpkg_lock", None)
+    if held:
+        held.close()
+    if a.dry_run:
+        return code
+    st.update(finished=int(time.time()), exit=code, result=RESULT[code],
+              message=msg)
+    try:
+        write_status(st)
+    except OSError as e:
+        say("could not write %s: %s" % (STATUS, e))
+    if code in (E_FAIL, E_TARGET, E_MISSING, E_LAYOUT, E_USAGE, E_CHECK) \
+            and a.trigger in ("timer", "apt") or (a.check and code == E_CHECK):
+        try:
+            if settings(read_conf()).get("mail"):
+                mail_root("os-clone: %s" % msg,
+                          "os-clone %s run (%s) ended with exit %d:\n\n%s\n\n"
+                          "The standby may not start until a copy succeeds."
+                          % (st["mode"], st["trigger"] or "check", code, msg))
+        except Stop:
+            pass
+    if lockf:
+        lockf.close()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

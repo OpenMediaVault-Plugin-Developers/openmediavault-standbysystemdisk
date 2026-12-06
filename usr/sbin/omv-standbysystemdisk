@@ -1,0 +1,918 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+#
+# This file is part of openmediavault-standbysystemdisk.
+#
+# openmediavault-standbysystemdisk is free software: you can redistribute it
+# and/or modify it under the terms of the GNU General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or any later version.
+#
+# openmediavault-standbysystemdisk is distributed in the hope that it will be
+# useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with openmediavault-standbysystemdisk. If not, see
+# <http://www.gnu.org/licenses/>.
+"""
+omv-standbysystemdisk - the plugin's side of the standby system disk.
+
+The clone itself is done by a separate tool, os-clone (the "engine"; see
+docs/engine-contract.md). This helper is the only place that runs it, so
+the web UI, the timer and the apt hook all go through the same checks.
+It never writes to a disk itself.
+
+Sub-commands:
+  status [--json]         State for the web UI and the dashboard.
+  disks [--json]          Whole disks, and whether each may be the standby.
+  run clone|check [--trigger=manual|timer|apt]
+                          Run the engine, passing its exit status through.
+  may-run-scheduled       Exit 0 if the scheduled clone may run now
+                          (ExecCondition of standbysystemdisk-clone.service).
+  apt-hook                DPkg::Pre-Invoke: clone before packages change.
+  watch                   Mail on a failed run, a stale standby, or a boot
+                          from the standby (hourly timer).
+  booted-from-standby     Exit 0 when the running system is the standby.
+  pause                   Stop all automatic copies until resume.
+  resume                  Allow copies again; the next one may overwrite a
+                          standby that was started since the last copy.
+"""
+
+import argparse
+import json
+import os
+import platform
+import socket
+import subprocess
+import sys
+import time
+
+# --- Paths. The engine's are part of docs/engine-contract.md. -----------
+
+ENGINE_DEFAULT = "/usr/sbin/os-clone"
+OMV_DEFAULTS = "/etc/default/openmediavault"
+CONFIG = "/etc/openmediavault-standbysystemdisk/config.json"
+ENGINE_STATUS = "/var/lib/os-clone/status.json"
+ENGINE_LOCK = "/run/os-clone.lock"
+WATCH_STATE = "/var/lib/openmediavault-standbysystemdisk/watch.json"
+PAUSE_STATE = "/var/lib/openmediavault-standbysystemdisk/pause.json"
+# Written on the standby while it runs; os-clone refuses to overwrite a
+# standby that has it (exit 10) unless told to.
+ENGINE_STARTED = "/var/lib/os-clone/standby-started"
+# Written by os-clone into each copy ("cloned=<epoch>"): when the copy the
+# standby runs was made. os-clone's status file is not copied.
+ENGINE_STAMP = "/etc/os-clone/standby-stamp"
+EFI_DIR = "/sys/firmware/efi"
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
+CLONE_TIMER = "standbysystemdisk-clone.timer"
+
+# Setting this to 1 lets apt go ahead without a clone, e.g.
+#   STANDBYSYSTEMDISK_SKIP=1 apt-get upgrade
+SKIP_ENV = "STANDBYSYSTEMDISK_SKIP"
+
+# Engine exit statuses (docs/engine-contract.md).
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_ON_STANDBY = 3
+EXIT_TARGET_UNSAFE = 4
+EXIT_NO_STANDBY = 5
+EXIT_BUSY = 6
+EXIT_ALREADY_DONE = 7
+EXIT_CHECK_PROBLEMS = 8
+EXIT_UNSUPPORTED = 9
+EXIT_STANDBY_STARTED = 10
+
+# File systems that make a disk part of something else.
+MEMBER_FSTYPES = {"linux_raid_member", "zfs_member", "LVM2_member",
+                  "crypto_LUKS", "bcache", "ceph_bluestore", "drbd"}
+MEMBER_TYPES = {"raid0", "raid1", "raid4", "raid5", "raid6", "raid10",
+                "linear", "lvm", "crypt", "dm", "md", "mpath"}
+# The labels os-clone gives the standby's file systems (usr/sbin/os-clone).
+STANDBY_LABEL = "omv-standby"           # ext4, /
+BOOT_LABEL = "omv-standby-boot"         # ext4, /boot (split layout)
+ESP_LABEL = "STANDBY_EFI"               # vfat, the EFI system partition
+SWAP_LABEL = "standby-swap"
+# What an earlier copy of / may hold besides its root (single layout: ESP
+# and swap; split layout: swap).
+CLONE_EXTRA = {("vfat", ESP_LABEL), ("swap", SWAP_LABEL)}
+# What an earlier copy of the boot stick holds, exactly.
+BOOT_CLONE = sorted([("vfat", ESP_LABEL), ("ext4", BOOT_LABEL)])
+# Space the standby needs beyond the files on / and the ESP.
+SIZE_MARGIN = 2 * 1024 ** 3
+# The kernel parameter only the standby's boot menu passes.
+MARKER = "os_clone=standby"
+CMDLINE = "/proc/cmdline"
+
+LSBLK_COLUMNS = ("NAME,PATH,TYPE,SIZE,MODEL,SERIAL,TRAN,RM,FSTYPE,LABEL,"
+                 "UUID,PARTTYPE,MOUNTPOINTS")
+
+
+# --- Small helpers ------------------------------------------------------
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            value = json.load(f)
+    except (OSError, ValueError):
+        return default
+    return value
+
+
+def write_json(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
+
+def engine_path():
+    """os-clone, or OMV_STANDBYSYSTEMDISK_ENGINE from the environment or
+    /etc/default/openmediavault."""
+    value = os.environ.get("OMV_STANDBYSYSTEMDISK_ENGINE")
+    if not value:
+        try:
+            with open(OMV_DEFAULTS) as f:
+                for line in f:
+                    key, _, rest = line.strip().partition("=")
+                    if key == "OMV_STANDBYSYSTEMDISK_ENGINE":
+                        value = rest.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    return value or ENGINE_DEFAULT
+
+
+def engine_installed():
+    path = engine_path()
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def load_config():
+    config = read_json(CONFIG, {}) or {}
+    return {
+        "enable": bool(config.get("enable", False)),
+        "serial": str(config.get("serial", "") or ""),
+        "bootserial": str(config.get("bootserial", "") or ""),
+        "holddays": int(config.get("holddays", 0) or 0),
+        "schedule": str(config.get("schedule", "off") or "off"),
+        "hour": int(config.get("hour", 3) or 0),
+        "aptclone": bool(config.get("aptclone", False)),
+        "staledays": int(config.get("staledays", 3) or 3),
+        "notify": bool(config.get("notify", False)),
+    }
+
+
+def lsblk():
+    out = subprocess.run(["lsblk", "--json", "--bytes", "--output",
+                          LSBLK_COLUMNS], capture_output=True, text=True,
+                         check=True, timeout=30).stdout
+    return json.loads(out).get("blockdevices", [])
+
+
+def root_used_bytes():
+    st = os.statvfs("/")
+    return (st.f_blocks - st.f_bfree) * st.f_frsize
+
+
+def omv_mount_uuids():
+    """File system UUIDs OMV mounts (Storage > File Systems). None if
+    they cannot be read: then no disk is offered at all."""
+    try:
+        out = subprocess.run(["omv-confdbadm", "read",
+                              "conf.system.filesystem.mountpoint"],
+                             capture_output=True, text=True, check=True,
+                             timeout=60).stdout
+        entries = json.loads(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    uuids = set()
+    for entry in entries if isinstance(entries, list) else []:
+        fsname = str(entry.get("fsname", ""))
+        if "/by-uuid/" in fsname:
+            fsname = fsname.rsplit("/", 1)[1]
+        if fsname and "/" not in fsname:
+            uuids.add(fsname.lower())
+    return uuids
+
+
+def lock_held():
+    """True while an engine run holds its lock (flock on ENGINE_LOCK)."""
+    import fcntl
+    try:
+        fd = os.open(ENGINE_LOCK, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def next_scheduled_run():
+    """Next time the clone timer fires (epoch), or None. systemd 257
+    ignores --timestamp=unix for this property, so its JSON timer list
+    (microseconds) comes first."""
+    def show(cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    try:
+        for t in json.loads(show(["systemctl", "list-timers", "--all",
+                                  "--output=json", CLONE_TIMER]) or "[]"):
+            if t.get("unit") == CLONE_TIMER and int(t.get("next") or 0) > 0:
+                return int(t["next"]) // 1000000
+    except (ValueError, TypeError, AttributeError):
+        pass
+    out = show(["systemctl", "show", "--value", "--property",
+                "NextElapseUSecRealtime", "--timestamp=unix", CLONE_TIMER])
+    if out.startswith("@") and out[1:].isdigit():
+        return int(out[1:])
+    return None
+
+
+def boot_id():
+    try:
+        with open(BOOT_ID) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def read_stamp():
+    """The running copy's stamp: {"cloned", "from", "from_boot", ...}."""
+    stamp = {}
+    try:
+        with open(ENGINE_STAMP) as f:
+            for line in f:
+                key, _, value = line.strip().partition("=")
+                stamp[key] = value
+    except OSError:
+        pass
+    return stamp
+
+
+def stamp_time():
+    """When the running copy was made (from its stamp), or None."""
+    value = read_stamp().get("cloned", "")
+    return int(value) if value.isdigit() else None
+
+
+def main_system_serials():
+    """On the standby: serials of the main system's devices, from the
+    stamp (from_boot only in copies made since it was added)."""
+    stamp = read_stamp()
+    return {s for s in (stamp.get("from"), stamp.get("from_boot")) if s}
+
+
+def read_pause():
+    """{"paused", "reason" ("manual"|"started"), "since", "detail",
+    "overwrite"}."""
+    state = read_json(PAUSE_STATE, {}) or {}
+    return {"paused": bool(state.get("paused")),
+            "reason": str(state.get("reason") or ""),
+            "since": int(state.get("since") or 0),
+            "detail": str(state.get("detail") or ""),
+            "overwrite": bool(state.get("overwrite"))}
+
+
+def pause(reason="manual", detail="", now=None):
+    state = read_pause()
+    if not state["paused"]:
+        state.update(paused=True, reason=reason, detail=detail,
+                     since=int(time.time()) if now is None else now)
+    state["overwrite"] = False
+    write_json(PAUSE_STATE, state)
+    return state
+
+
+def resume():
+    """Copies run again. After an automatic pause the next copy may
+    overwrite the standby, which was started since the last copy."""
+    state = read_pause()
+    write_json(PAUSE_STATE, {"paused": False,
+                             "overwrite": state["paused"] or
+                             state["overwrite"]})
+
+
+def mark_standby_started(now=None):
+    """On the standby: leave the mark that stops the main system from
+    copying over it without asking."""
+    if os.path.exists(ENGINE_STARTED):
+        return False
+    os.makedirs(os.path.dirname(ENGINE_STARTED), exist_ok=True)
+    with open(ENGINE_STARTED, "w") as f:
+        f.write("%d\n" % (int(time.time()) if now is None else now))
+    return True
+
+
+def walk(node, ancestors=()):
+    """Yield (node, ancestors) depth first."""
+    yield node, ancestors
+    for child in node.get("children") or []:
+        yield from walk(child, ancestors + (node,))
+
+
+def mountpoints(node):
+    return [m for m in node.get("mountpoints") or [] if m]
+
+
+# --- System layout ------------------------------------------------------
+
+def layout(devices, machine=None, efi=None):
+    """Where the running system lives, and whether os-clone supports it.
+
+    Supported on UEFI x86-64 with / on an ext4 partition of a whole disk:
+    - "single": /boot on /, the EFI system partition on the same disk;
+    - "split": the EFI system partition and an ext4 /boot together on
+      another disk, usually a USB stick (for firmware that cannot start
+      from SATA). The standby is then a stick and a disk.
+    """
+    machine = machine or platform.machine()
+    efi = os.path.isdir(EFI_DIR) if efi is None else efi
+    result = {"supported": False, "reason": "", "kind": "",
+              "root_disk": None, "boot_disk": None, "esp_size": 0,
+              "boot_size": 0}
+    mounts = {}
+    for disk in devices:
+        for node, ancestors in walk(disk):
+            for mp in mountpoints(node):
+                mounts[mp] = (node, ancestors)
+    if "/" not in mounts:
+        result["reason"] = "noroot"
+        return result
+    node, ancestors = mounts["/"]
+    top = ancestors[0] if ancestors else node
+    if top.get("type") == "disk":
+        result["root_disk"] = top
+
+    def plain(n, anc):
+        return n.get("type") == "part" and len(anc) == 1 and \
+            anc[0].get("type") == "disk"
+
+    if machine not in ("x86_64", "amd64"):
+        result["reason"] = "arch"
+    elif not efi:
+        result["reason"] = "bios"
+    elif not plain(node, ancestors) or \
+            any(a.get("type") in MEMBER_TYPES for a in ancestors):
+        result["reason"] = "rootstack"
+    elif node.get("fstype") != "ext4":
+        result["reason"] = "rootfs"
+    elif "/boot/efi" not in mounts:
+        result["reason"] = "noesp"
+    else:
+        esp, esp_anc = mounts["/boot/efi"]
+        if not plain(esp, esp_anc) or esp.get("fstype") != "vfat":
+            result["reason"] = "espdisk"
+        elif "/boot" in mounts:
+            boot, boot_anc = mounts["/boot"]
+            if plain(boot, boot_anc) and boot_anc[0] is esp_anc[0] and \
+                    esp_anc[0] is not top and boot.get("fstype") == "ext4":
+                result.update(supported=True, kind="split",
+                              boot_disk=esp_anc[0],
+                              esp_size=int(esp.get("size") or 0),
+                              boot_size=int(boot.get("size") or 0))
+            else:
+                result["reason"] = "bootpart"
+        elif esp_anc[0] is not top:
+            result["reason"] = "espdisk"
+        else:
+            result.update(supported=True, kind="single",
+                          esp_size=int(esp.get("size") or 0))
+    return result
+
+
+def running_from_standby(info, config, cmdline=None):
+    """True when the running system is the standby copy: its boot menu
+    passes MARKER, or / or /boot is on a chosen standby device."""
+    if cmdline is None:
+        try:
+            with open(CMDLINE) as f:
+                cmdline = f.read()
+        except OSError:
+            cmdline = ""
+    if MARKER in cmdline.split():
+        return True
+    for key, disk_key in (("serial", "root_disk"), ("bootserial", "boot_disk")):
+        disk = info.get(disk_key) or {}
+        serial = (disk.get("serial") or "").strip()
+        if config.get(key) and serial == config[key]:
+            return True
+    return False
+
+
+def needs_boot_device(info):
+    return info.get("kind") == "split"
+
+
+def configured(config, info):
+    """True when every standby device this layout needs is chosen."""
+    return bool(config["serial"]) and (
+        not needs_boot_device(info) or bool(config["bootserial"]))
+
+
+# --- Disks --------------------------------------------------------------
+
+def classify(disk, info, needed, omv_uuids, needed_boot=0):
+    """(role, eligible, boot_eligible, detail) for one whole disk.
+
+    Roles: system, nodevice, noserial, mounted, member, omvfs, clone,
+    bootclone, empty, data, toosmall. "eligible": may hold the copy of /;
+    "boot_eligible": may be the standby boot stick (split layout only).
+    """
+    running = [info.get("root_disk"), info.get("boot_disk")]
+    if any(d is not None and disk.get("path") == d.get("path")
+           for d in running):
+        return "system", False, False, ""
+    if not (disk.get("serial") or "").strip():
+        return "noserial", False, False, ""
+    nodes = [n for n, _ in walk(disk)]
+    for node in nodes:
+        mps = mountpoints(node)
+        if mps:
+            return "mounted", False, False, mps[0]
+    for node in nodes:
+        if node.get("fstype") in MEMBER_FSTYPES or \
+                node.get("type") in MEMBER_TYPES:
+            return ("member", False, False,
+                    node.get("fstype") or node.get("type"))
+    if omv_uuids is None:
+        return "omvfs", False, False, "unknown"
+    for node in nodes:
+        if (node.get("uuid") or "").lower() in omv_uuids:
+            return "omvfs", False, False, node.get("path") or ""
+    # A file system without a label (or a partition without a file
+    # system) has None here; sort as "" so mixed partitions compare.
+    parts = sorted((p.get("fstype") or "", p.get("label") or "")
+                   for p in nodes[1:])
+    size = int(disk.get("size") or 0)
+    split = needs_boot_device(info)
+    if parts.count(("ext4", STANDBY_LABEL)) == 1 and \
+            all(p == ("ext4", STANDBY_LABEL) or p in CLONE_EXTRA
+                for p in parts):
+        role, root_ok, boot_ok = "clone", size >= needed, False
+    elif parts == BOOT_CLONE:
+        role, root_ok, boot_ok = "bootclone", False, split
+        if not split:
+            return role, False, False, ""
+    elif not parts and not disk.get("fstype"):
+        role, root_ok, boot_ok = ("empty", size >= needed,
+                                  split and size >= needed_boot)
+    else:
+        return "data", False, False, ""
+    if not (root_ok or boot_ok):
+        return "toosmall", False, False, str(needed if role != "bootclone"
+                                             else needed_boot)
+    return role, root_ok, boot_ok, ""
+
+
+def disk_rows(devices=None, config=None, info=None, used=None,
+              omv_uuids=None, read_omv=True, cmdline=None):
+    devices = lsblk() if devices is None else devices
+    config = load_config() if config is None else config
+    info = layout(devices) if info is None else info
+    on_standby = running_from_standby(info, config, cmdline)
+    main_serials = main_system_serials() if on_standby else set()
+    if used is None:
+        used = root_used_bytes()
+    if omv_uuids is None and read_omv:
+        omv_uuids = omv_mount_uuids()
+    needed = needed_boot = 0
+    if info.get("supported"):
+        needed = int(used * 1.1) + SIZE_MARGIN
+        if info.get("kind") == "single":
+            needed += info.get("esp_size", 0)
+        else:
+            needed_boot = info.get("esp_size", 0) + \
+                info.get("boot_size", 0) + 16 * 1024 ** 2
+    rows = []
+    for disk in devices:
+        if disk.get("type") != "disk":
+            continue
+        role, eligible, boot_eligible, detail = classify(
+            disk, info, needed, omv_uuids, needed_boot)
+        serial = (disk.get("serial") or "").strip()
+        if serial and serial in main_serials and role != "system":
+            # Running from the standby: never offer, or advise wiping,
+            # the main system's own devices.
+            role, eligible, boot_eligible, detail = "mainsystem", False, \
+                False, ""
+        rows.append({
+            "devicefile": disk.get("path") or "/dev/" + disk.get("name", ""),
+            "model": (disk.get("model") or "").strip(),
+            "serial": serial,
+            "size": int(disk.get("size") or 0),
+            "transport": disk.get("tran") or "",
+            "removable": bool(disk.get("rm")),
+            "role": role,
+            "eligible": eligible,
+            "boot_eligible": boot_eligible,
+            "detail": detail,
+            "selected": bool(serial) and serial == config["serial"],
+            "bootselected": bool(serial) and serial == config["bootserial"],
+            "needed": needed,
+            "needed_boot": needed_boot,
+            "split": needs_boot_device(info),
+            "onstandby": on_standby,
+        })
+    return rows
+
+
+# --- Status -------------------------------------------------------------
+
+def status(devices=None, config=None, now=None, cmdline=None):
+    now = int(time.time()) if now is None else now
+    devices = lsblk() if devices is None else devices
+    config = load_config() if config is None else config
+    info = layout(devices)
+    root_disk = info.get("root_disk") or {}
+    root_serial = (root_disk.get("serial") or "").strip()
+    split = needs_boot_device(info)
+
+    def find(serial):
+        for disk in devices:
+            if disk.get("type") == "disk" and serial and \
+                    (disk.get("serial") or "").strip() == serial:
+                return disk
+        return None
+
+    standby = find(config["serial"])
+    standby_boot = find(config["bootserial"]) if split else None
+    present = standby is not None and (not split or standby_boot is not None)
+    is_set = configured(config, info)
+    last = read_json(ENGINE_STATUS)
+    if not isinstance(last, dict):
+        last = None
+    last_clone = last.get("last_clone") if last else None
+    on_standby = running_from_standby(info, config, cmdline)
+    if on_standby and not last_clone:
+        last_clone = stamp_time()
+    age = now - int(last_clone) if last_clone else None
+    stale = config["enable"] and (
+        age is None or age > config["staledays"] * 86400)
+    running = lock_held()
+    installed = engine_installed()
+    paused = read_pause()
+
+    if not info["supported"]:
+        state = "unsupported"
+    elif on_standby:
+        state = "onstandby"
+    elif not installed:
+        state = "noengine"
+    elif not is_set:
+        state = "unconfigured"
+    elif not config["enable"]:
+        state = "disabled"
+    elif paused["paused"]:
+        state = "paused"
+    elif running:
+        state = "running"
+    elif not present:
+        state = "missing"
+    elif last and last.get("result") == "failed":
+        state = "failed"
+    elif stale:
+        state = "stale"
+    else:
+        state = "ok"
+
+    return {
+        "state": state,
+        "supported": info["supported"],
+        "unsupported": info["reason"],
+        "layout": info.get("kind") or "",
+        "bootserial": config["bootserial"],
+        "holddays": config["holddays"],
+        "engine": engine_path(),
+        "engine_installed": installed,
+        "enabled": config["enable"],
+        "serial": config["serial"],
+        "schedule": config["schedule"],
+        "hour": config["hour"],
+        "aptclone": config["aptclone"],
+        "staledays": config["staledays"],
+        "paused": paused["paused"],
+        "pause_reason": paused["reason"],
+        "paused_since": paused["since"] or None,
+        "pause_detail": paused["detail"],
+        "standby_present": present,
+        "standby_boot": {
+            "devicefile": standby_boot.get("path"),
+            "model": (standby_boot.get("model") or "").strip(),
+            "size": int(standby_boot.get("size") or 0),
+            "transport": standby_boot.get("tran") or "",
+        } if standby_boot else None,
+        "standby": {
+            "devicefile": standby.get("path"),
+            "model": (standby.get("model") or "").strip(),
+            "size": int(standby.get("size") or 0),
+            "transport": standby.get("tran") or "",
+        } if standby else None,
+        "root_disk": {
+            "devicefile": root_disk.get("path"),
+            "model": (root_disk.get("model") or "").strip(),
+            "serial": root_serial,
+        } if root_disk else None,
+        "booted_from_standby": on_standby,
+        "running": running,
+        "last_run": last,
+        "last_clone": last_clone,
+        "age": age,
+        "stale": stale,
+        "next_run": next_scheduled_run() if config["enable"] and
+        config["schedule"] != "off" and not on_standby and
+        not paused["paused"] else None,
+        "can_clone": info["supported"] and installed and not on_standby and
+        not running and present and is_set and not paused["paused"],
+        "can_pause": config["enable"] and is_set and not on_standby and
+        not paused["paused"],
+        "can_resume": paused["paused"] and not on_standby,
+        "can_check": installed and not running and present and is_set and
+        not on_standby,
+    }
+
+
+def booted_from_standby(devices=None, config=None, cmdline=None):
+    devices = lsblk() if devices is None else devices
+    config = load_config() if config is None else config
+    return running_from_standby(layout(devices), config, cmdline)
+
+
+# --- Running the engine -------------------------------------------------
+
+def engine_args(mode, trigger, overwrite=False):
+    """The engine's command line for a mode (docs/engine-contract.md)."""
+    if mode == "clone":
+        return [engine_path(), "--trigger", trigger] + (
+            ["--overwrite-started"] if overwrite else [])
+    if mode == "check":
+        return [engine_path(), "--check"]
+    raise ValueError(mode)
+
+
+def run_engine(mode, trigger="manual"):
+    """Run the engine with this process's stdout/stderr; its exit status."""
+    if not engine_installed():
+        print("The clone tool %s is not installed." % engine_path(),
+              file=sys.stderr)
+        return EXIT_USAGE
+    state = read_pause()
+    overwrite = mode == "clone" and state["overwrite"]
+    try:
+        code = subprocess.call(engine_args(mode, trigger, overwrite))
+    except OSError as e:
+        print("Cannot run %s: %s" % (engine_path(), e), file=sys.stderr)
+        return EXIT_FAILED
+    if mode == "clone" and code == EXIT_OK and overwrite:
+        write_json(PAUSE_STATE, {"paused": False, "overwrite": False})
+    if mode == "clone" and code == EXIT_STANDBY_STARTED:
+        # The standby was started since the last copy: stop every
+        # automatic copy until the admin resumes them.
+        pause("started")
+    return code
+
+
+def may_run_scheduled(config=None, devices=None):
+    """(ok, why) for a scheduled clone. A missing standby or a failing
+    engine still run, so that the failure is recorded and reported."""
+    config = load_config() if config is None else config
+    if not config["enable"] or not config["serial"]:
+        return False, "standby clones are turned off"
+    if not config["bootserial"]:
+        info = layout(lsblk() if devices is None else devices)
+        if not configured(config, info):
+            return False, "the standby boot stick is not chosen"
+    if not engine_installed():
+        return False, "the clone tool %s is not installed" % engine_path()
+    if read_pause()["paused"]:
+        return False, "copies are paused (Status page: Pause / resume copies)"
+    if booted_from_standby(devices, config):
+        return False, "running from the standby disk"
+    return True, ""
+
+
+def apt_hook(config=None, devices=None):
+    """Exit status for DPkg::Pre-Invoke. Non-zero stops apt."""
+    config = load_config() if config is None else config
+    if os.environ.get(SKIP_ENV) == "1":
+        print("Standby system disk: %s=1, packages change without a clone "
+              "first." % SKIP_ENV)
+        return 0
+    if not config["enable"] or not config["aptclone"] or not config["serial"]:
+        return 0
+    try:
+        info = layout(lsblk() if devices is None else devices)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        info = {}
+    if info.get("supported") and not configured(config, info):
+        print("Standby system disk: the standby boot stick is not chosen; "
+              "packages change without a clone first.")
+        return 0
+    if not engine_installed():
+        print("Standby system disk: the clone tool %s is not installed; "
+              "packages change without a clone first." % engine_path())
+        return 0
+    if read_pause()["paused"]:
+        print("Standby system disk: copies are paused; packages change "
+              "without a clone first.")
+        return 0
+    try:
+        on_standby = booted_from_standby(devices, config)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        on_standby = False
+    if on_standby:
+        # Never stand in the way of repairs while running from the copy.
+        print("Standby system disk: running from the STANDBY disk; no "
+              "clone is made.")
+        return 0
+    print("Standby system disk: copying the system to the standby disk "
+          "before packages change ...")
+    sys.stdout.flush()
+    code = run_engine("clone", "apt")
+    if code in (EXIT_OK, EXIT_ALREADY_DONE):
+        return 0
+    if code == EXIT_STANDBY_STARTED:
+        print("Standby system disk: the standby was started since the last "
+              "copy, so it is left alone and copies are paused. Packages "
+              "change without a clone first.")
+        return 0
+    print("\nStandby system disk: the clone FAILED (exit status %d), so no "
+          "packages were changed.\nThe standby still holds the previous copy. "
+          "To go ahead anyway, turn off 'Clone before updates' in\nSystem > "
+          "Standby system disk > Settings, or run apt with %s=1." %
+          (code, SKIP_ENV), file=sys.stderr)
+    return 1
+
+
+# --- Notifications ------------------------------------------------------
+
+def send_mail(subject, body):
+    """Mail root; OMV's postfix forwards it to the notification address."""
+    message = "To: root\nSubject: %s\n\n%s\n" % (subject, body)
+    try:
+        subprocess.run(["/usr/sbin/sendmail", "-t"], input=message, text=True,
+                       capture_output=True, timeout=30, check=True)
+        return True
+    except (OSError, subprocess.SubprocessError) as e:
+        print("Cannot send notification: %s" % e, file=sys.stderr)
+        return False
+
+
+def describe_age(seconds):
+    if seconds is None:
+        return "never"
+    hours = seconds // 3600
+    if hours < 48:
+        return "%d hours ago" % hours
+    return "%d days ago" % (hours // 24)
+
+
+def watch(now=None, mail=send_mail, devices=None, config=None):
+    """Send at most one mail per event. Returns the subjects sent."""
+    now = int(time.time()) if now is None else now
+    config = load_config() if config is None else config
+    sent = []
+    if not config["serial"]:
+        return sent
+    st = status(devices, config, now)
+    if st["booted_from_standby"]:
+        try:
+            mark_standby_started(now)
+        except OSError as e:
+            print("Cannot mark the standby as started: %s" % e,
+                  file=sys.stderr)
+    if not config["notify"]:
+        return sent
+    state = read_json(WATCH_STATE, {}) or {}
+    host = socket.gethostname()
+
+    if st["booted_from_standby"]:
+        bid = boot_id()
+        if bid and state.get("standby_boot") != bid:
+            subject = "%s is running from its STANDBY system disk" % host
+            body = ("The NAS started from the standby copy of its system "
+                    "disk, not from the main system disk.\nEither the main "
+                    "disk failed, or the standby was chosen in the boot "
+                    "menu.\n\nScheduled clones and the clone before updates "
+                    "are paused until it runs from the main disk again.\n"
+                    "Open System > Standby system disk for details.")
+            if mail(subject, body):
+                state["standby_boot"] = bid
+                sent.append(subject)
+        write_json(WATCH_STATE, state)
+        return sent
+
+    if st["paused"] and st["pause_reason"] == "started" and \
+            state.get("pause_mailed") != st["paused_since"]:
+        subject = "%s: standby copies are PAUSED" % host
+        body = ("The standby was started since the last copy, so the main "
+                "system left it alone instead of copying over it: it may "
+                "hold work done while running from it.\n\nNo automatic "
+                "copies are made until you click Pause / resume copies in System > "
+                "Standby system disk. The next copy then replaces the "
+                "standby.")
+        if mail(subject, body):
+            state["pause_mailed"] = st["paused_since"]
+            sent.append(subject)
+
+    last = st["last_run"] or {}
+    finished = int(last.get("finished") or 0)
+    if last.get("result") == "failed" and \
+            finished > int(state.get("failure_mailed") or 0):
+        subject = "%s: copying the system disk to the standby FAILED" % host
+        body = ("The %s %s run at %s ended with exit status %s:\n\n  %s\n\n"
+                "The standby still holds the copy from %s.\nOpen System > "
+                "Standby system disk for details." % (
+                    last.get("trigger") or "manual", last.get("mode") or
+                    "clone", time.strftime("%Y-%m-%d %H:%M",
+                                           time.localtime(finished)),
+                    last.get("exit"), last.get("message") or "(no message)",
+                    describe_age(st["age"])))
+        if mail(subject, body):
+            state["failure_mailed"] = finished
+            sent.append(subject)
+
+    if config["enable"] and st["stale"] and \
+            now - int(state.get("stale_mailed") or 0) >= 86400:
+        subject = "%s: the standby system disk is out of date" % host
+        body = ("The last good copy of the system disk was made %s; the "
+                "limit is %d days.\nOpen System > Standby system disk to "
+                "see why, or click Clone now." % (
+                    describe_age(st["age"]), config["staledays"]))
+        if mail(subject, body):
+            state["stale_mailed"] = now
+            sent.append(subject)
+    elif not st["stale"]:
+        state.pop("stale_mailed", None)
+
+    write_json(WATCH_STATE, state)
+    return sent
+
+
+# --- Command line -------------------------------------------------------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="omv-standbysystemdisk",
+                                     description=__doc__.split("\n")[1])
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("status", "disks"):
+        p = sub.add_parser(name)
+        p.add_argument("--json", action="store_true")
+    p = sub.add_parser("run")
+    p.add_argument("mode", choices=["clone", "check"])
+    p.add_argument("--trigger", choices=["manual", "timer", "apt"],
+                   default="manual")
+    for name in ("may-run-scheduled", "apt-hook", "watch",
+                 "booted-from-standby", "pause", "resume"):
+        sub.add_parser(name)
+    args = parser.parse_args(argv)
+
+    if args.command == "status":
+        result = status()
+        print(json.dumps(result) if args.json else
+              json.dumps(result, indent=2))
+        return 0
+    if args.command == "disks":
+        result = disk_rows()
+        print(json.dumps(result) if args.json else
+              json.dumps(result, indent=2))
+        return 0
+    if args.command == "run":
+        if args.mode == "clone" and args.trigger != "manual":
+            ok, why = may_run_scheduled()
+            if not ok:
+                print("Not cloning: %s." % why)
+                return 0
+        return run_engine(args.mode, args.trigger)
+    if args.command == "may-run-scheduled":
+        ok, why = may_run_scheduled()
+        if not ok:
+            print("Scheduled clone skipped: %s." % why)
+        return 0 if ok else 1
+    if args.command == "apt-hook":
+        return apt_hook()
+    if args.command == "watch":
+        watch()
+        return 0
+    if args.command == "booted-from-standby":
+        return 0 if booted_from_standby() else 1
+    if args.command == "pause":
+        pause("manual")
+        return 0
+    if args.command == "resume":
+        resume()
+        return 0
+    return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,143 @@
+version: "1.0"
+type: component
+data:
+  name: omv-system-standbysystemdisk-status-form-page
+  type: formPage
+  config:
+    autoReload: 10000
+    request:
+      service: StandbySystemDisk
+      get:
+        method: getStatus
+    fields:
+      # OMV form hints cannot be shown or hidden by a constraint, so all
+      # warnings come in this one field, shown only when not empty.
+      # OMV never re-checks a rule that reads the field itself, so each
+      # rule reads a separate yes/no field.
+      - type: hidden
+        name: hasattention
+        value: false
+      - type: hidden
+        name: hasmessage
+        value: false
+      - type: textarea
+        name: attention
+        label: _("Needs attention")
+        readonly: true
+        rows: 8
+        modifiers:
+          - type: visible
+            constraint:
+              operator: truthy
+              arg0:
+                prop: hasattention
+      - type: textInput
+        name: statetext
+        label: _("Standby copy")
+        readonly: true
+      - type: textInput
+        name: lastclone
+        label: _("Last good copy")
+        readonly: true
+      - type: textInput
+        name: lastrun
+        label: _("Last run")
+        readonly: true
+      - type: textInput
+        name: lastmessage
+        label: _("Message")
+        readonly: true
+        modifiers:
+          - type: visible
+            constraint:
+              operator: truthy
+              arg0:
+                prop: hasmessage
+      - type: textInput
+        name: bootedfrom
+        label: _("Running from")
+        readonly: true
+      - type: textInput
+        name: standby
+        label: _("Standby disk")
+        readonly: true
+      - type: hidden
+        name: split
+        value: false
+      - type: textInput
+        name: standbyboot
+        label: _("Standby boot stick")
+        readonly: true
+        modifiers:
+          - type: visible
+            constraint:
+              operator: truthy
+              arg0:
+                prop: split
+      - type: textInput
+        name: scheduletext
+        label: _("Copies are made")
+        readonly: true
+      - type: textInput
+        name: nextrun
+        label: _("Next scheduled copy")
+        readonly: true
+      # Buttons are enabled from form values only, so these must be fields.
+      - type: hidden
+        name: canclone
+        value: false
+      - type: hidden
+        name: cantoggle
+        value: false
+      - type: hidden
+        name: cancheck
+        value: false
+    buttons:
+      - text: _("Clone now")
+        class: omv-background-color-pair-primary
+        enabledConstraint:
+          operator: truthy
+          arg0:
+            prop: canclone
+        confirmationDialogConfig:
+          template: confirmation
+          message: _("Copy the running system onto the standby disk now? The standby's previous copy is replaced. This takes a few minutes; the NAS keeps working meanwhile.")
+        execute:
+          type: taskDialog
+          taskDialog:
+            config:
+              title: _("Copying the system to the standby disk ...")
+              startOnInit: true
+              request:
+                service: StandbySystemDisk
+                method: cloneNow
+      # OMV buttons cannot change their label, so one button flips the
+      # state; "Standby copy" above says which it is.
+      - text: _("Pause / resume copies")
+        enabledConstraint:
+          operator: truthy
+          arg0:
+            prop: cantoggle
+        confirmationDialogConfig:
+          template: confirmation
+          message: _("Pause copies if they run, or resume them if they are paused? While paused there is no nightly copy and no copy before updates. After a resume, the next copy replaces what is on the standby, including anything done while the NAS ran from it.")
+        execute:
+          type: request
+          request:
+            service: StandbySystemDisk
+            method: togglePause
+            reloadDataOnSuccess: true
+      - text: _("Check")
+        enabledConstraint:
+          operator: truthy
+          arg0:
+            prop: cancheck
+        execute:
+          type: taskDialog
+          taskDialog:
+            config:
+              title: _("Checking the standby disk ...")
+              startOnInit: true
+              request:
+                service: StandbySystemDisk
+                method: check

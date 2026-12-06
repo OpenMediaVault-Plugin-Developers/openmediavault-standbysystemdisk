@@ -1,0 +1,14 @@
+[Unit]
+Description=Scheduled copy of the system disk to the standby disk (openmediavault-standbysystemdisk)
+Documentation=https://github.com/nader-eloshaiker/openmediavault-standbysystemdisk
+
+[Timer]
+# Salt sets the time in standbysystemdisk-clone.timer.d/openmediavault.conf.
+OnCalendar=*-*-* 03:00:00
+# A missed run is not made up at start-up: right after a reboot is when a
+# bad update shows itself, and the standby must still hold the copy from
+# before it.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,32 @@
+Source: openmediavault-standbysystemdisk
+Section: admin
+XB-Plugin-Section: system
+Priority: optional
+Maintainer: Nader Eloshaiker <1904325+nader-eloshaiker@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), python3
+Standards-Version: 4.7.2
+Homepage: https://github.com/nader-eloshaiker/openmediavault-standbysystemdisk
+Vcs-Git: https://github.com/nader-eloshaiker/openmediavault-standbysystemdisk.git
+Vcs-Browser: https://github.com/nader-eloshaiker/openmediavault-standbysystemdisk
+
+Package: openmediavault-standbysystemdisk
+Architecture: all
+Depends: openmediavault (>= 8),
+         python3 (>= 3.9),
+         dosfstools,
+         e2fsprogs,
+         efibootmgr,
+         fdisk,
+         rsync,
+         ${misc:Depends}
+Description: OpenMediaVault plugin to keep a bootable standby system disk
+ Keeps a second disk as a startable copy of the openmediavault system
+ disk. The copy is refreshed every night and before every package
+ update. If the system disk dies, the firmware starts the NAS from the
+ copy; if an update breaks the system, the copy from before the update
+ can be chosen in the boot menu.
+ .
+ The copying is done by the included os-clone tool, which this plugin
+ configures, schedules and monitors. Supports UEFI systems with an ext4
+ root file system on a plain partition, including systems that start
+ from a separate USB stick holding the EFI system partition and /boot.

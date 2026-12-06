@@ -1,0 +1,100 @@
+# Testing
+
+## Without hardware
+
+```sh
+make test          # helper unit tests: layouts, disk rules, states, apt hook, mails
+make docker-check  # the same plus YAML, PHP and shell syntax, build and lintian (as CI)
+make -C os-clone integration   # a full copy on loop devices, both layouts (Docker)
+```
+
+The integration test runs the real os-clone against disk images in a
+privileged container: partitioning, the copy, fstab and GRUB on the copy,
+the refusals and the hold after an update. It cannot start the copy.
+
+The tests run the helper against fake `lsblk` trees and a fake engine
+that records its arguments. Nothing touches a disk.
+
+## UI without os-clone
+
+`tools/fake-os-clone` acts like os-clone (lock, output, status file,
+exit statuses) but **copies nothing**. On a test VM:
+
+```sh
+install -m 755 tools/fake-os-clone /usr/local/sbin/fake-os-clone
+echo OMV_STANDBYSYSTEMDISK_ENGINE=/usr/local/sbin/fake-os-clone >> /etc/default/openmediavault
+```
+
+`FAKE_EXIT=1` (set in the environment of the run, e.g. in a
+`systemctl edit standbysystemdisk-clone.service` drop-in) makes it fail,
+which covers the failure mail and the red dashboard tile.
+
+## VM test plan (with os-clone)
+
+A UEFI VM (OVMF) with two virtual disks of different sizes, OMV 8
+installed on the first. Agents need the owner's consent before each step
+that writes a disk or reboots the VM.
+
+1. **Settings.** The Disks tab lists both disks, the system disk
+   refused. Add a third disk with an ext4 file system: it is refused as
+   holding data. Choose the second disk: the serial confirmation appears;
+   a wrong serial is refused; the right one saves. Apply.
+2. **Clone now.** The dialog shows os-clone's output; Status turns *Up to
+   date*; the dashboard tile is green.
+3. **Boot the standby** from the firmware boot menu (*OMV standby*):
+   - the login banner says `STANDBY CLONE from <date>`;
+   - the Status page warns at the top; Clone now is disabled;
+   - `/proc/cmdline` has `os_clone=standby`, and `efibootmgr` shows
+     `BootCurrent` = the *OMV standby* entry;
+   - `systemctl start standbysystemdisk-clone.service` is skipped by its
+     `ExecCondition`;
+   - `apt-get install --reinstall nano` goes ahead without a clone;
+   - one mail arrives (with notifications on);
+   - after 2 minutes, `/var/lib/os-clone/standby-started` exists.
+
+   Start from the main disk again. The next copy (Clone now is disabled,
+   so `systemctl start standbysystemdisk-clone.service`) leaves the
+   standby alone: Status says *Paused* with the reason, one mail arrives,
+   `apt-get install --reinstall nano` goes ahead without a copy. **Pause / resume copies**, then **Clone now** replaces the standby.
+4. **Dead main disk.** Detach the first disk; the VM starts from the
+   standby by itself.
+5. **Rebuild.** Not built yet (`os-clone --reverse`); skip.
+6. **apt hook.** With *Copy before every update* on, `apt-get install
+   --reinstall nano` clones first. Detach the standby: apt stops with the
+   message and changes nothing; `STANDBYSYSTEMDISK_SKIP=1 apt-get ...`
+   goes ahead.
+7. **Stale.** Set the limit to 1 day, turn the schedule off, move the
+   clock forward: Status says *Out of date*, one mail a day.
+   **Hold.** After a copy made by the apt hook, `systemctl start
+   standbysystemdisk-clone.service` ends with *kept the copy made before
+   the update* (exit 7, not a failure) until the days in *Keep the copy
+   from before an update* have passed.
+8. **Remove the plugin.** `/etc/apt/apt.conf.d/05openmediavault-standbysystemdisk`
+   is gone and apt works; purge removes the settings.
+
+Then repeat 1–3 on the reference NAS, with the owner present.
+
+## The reference NAS (split layout)
+
+Its ESP and `/boot` are on USB stick A, `/` on the first M.2; the standby
+is stick B and the second M.2. Each step that writes a disk or a boot
+entry, or reboots, needs the owner's OK, and a heads-up to the session
+that owns the qnap plugin before a reboot.
+
+1. Install the plugin. Settings shows *Standby boot stick*; the Disks tab
+   shows stick A and the first M.2 as the running system.
+2. `os-clone --dry-run` with the settings saved but not enabled:
+   the right stick and M.2, by serial. Check `head -3 /usr/sbin/grub-install`:
+   if Proxmox's wrapper is there, it must pass through to the real one.
+3. Wipe the old partitions off the second M.2 (owner's OK), so it is
+   offered.
+4. Choose and confirm both, enable, Apply, **Clone now** (owner's OK:
+   writes stick B, the second M.2 and one boot entry). Then **Check**, and
+   `efibootmgr -v`: *OMV standby* right after the main entry.
+5. Start from *OMV standby* (owner's OK, reboot): the checks of step 3
+   above. Then start from the main system again: no marker in
+   `/proc/cmdline`.
+
+If the first M.2 dies, stick A still starts but cannot find `/`: choose
+*OMV standby* in the firmware's boot menu. If stick A dies, the firmware
+moves on to *OMV standby* by itself.

@@ -1,0 +1,22 @@
+version: "1.0"
+type: dashboard-widget
+data:
+  id: 5c9e1b74-3a2f-4d86-b0e7-2f8a6d4c1e93
+  type: grid
+  reloadPeriod: 60000
+  permissions:
+    role:
+      - admin
+  title: _("Standby system disk")
+  description: _("Shows how old the standby copy of the system disk is, and which disk the NAS is running from.")
+  grid:
+    item:
+      content: '{{ label }}<br>{{ value }}'
+      class: 'omv-cursor-pointer omv-text-center omv-text-nowrap {{ colour }}'
+      tooltip: '{{ value }}'
+      url: '/system/standbysystemdisk/status'
+    store:
+      proxy:
+        service: StandbySystemDisk
+        get:
+          method: getDashboard

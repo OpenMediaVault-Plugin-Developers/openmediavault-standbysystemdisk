@@ -1,0 +1,7 @@
+version: "1.0"
+type: navigation-item
+data:
+  path: "system.standbysystemdisk"
+  text: _("Standby system disk")
+  icon: "mdi:harddisk-plus"
+  url: "/system/standbysystemdisk"

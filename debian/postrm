@@ -1,0 +1,66 @@
+#!/bin/sh
+#
+# This file is part of openmediavault-standbysystemdisk.
+#
+# openmediavault-standbysystemdisk is free software: you can redistribute it
+# and/or modify it under the terms of the GNU General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or any later version.
+#
+# openmediavault-standbysystemdisk is distributed in the hope that it will be
+# useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with openmediavault-standbysystemdisk. If not, see
+# <http://www.gnu.org/licenses/>.
+
+set -e
+
+OMV_AVAILABLE=false
+if [ -f /etc/default/openmediavault ] && [ -f /usr/share/openmediavault/scripts/helper-functions ]; then
+    . /etc/default/openmediavault
+    . /usr/share/openmediavault/scripts/helper-functions
+    OMV_AVAILABLE=true
+fi
+
+case "$1" in
+    purge)
+        if [ "${OMV_AVAILABLE}" = "true" ]; then
+            dpkg-trigger update-workbench
+            # omv-confdbadm cannot be used here, the datamodel is gone.
+            omv_config_delete "/config/services/standbysystemdisk"
+        fi
+        rm -rf /etc/openmediavault-standbysystemdisk \
+            /var/lib/openmediavault-standbysystemdisk
+        # The settings salt wrote for os-clone; its own state stays.
+        rm -f /etc/os-clone/os-clone.conf /etc/os-clone/excludes
+        rmdir /etc/os-clone 2>/dev/null || :
+    ;;
+
+    remove)
+        if [ "${OMV_AVAILABLE}" = "true" ]; then
+            dpkg-trigger update-workbench
+        fi
+        # Without the plugin there is nothing to run before dpkg, and the
+        # timer must not keep its schedule.
+        rm -f /etc/apt/apt.conf.d/05openmediavault-standbysystemdisk
+        rm -rf /etc/systemd/system/standbysystemdisk-clone.timer.d
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload >/dev/null || :
+        fi
+    ;;
+
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+    ;;
+
+    *)
+        echo "postrm called with unknown argument '$1'" >&2
+        exit 1
+    ;;
+esac
+
+#DEBHELPER#
+
+exit 0

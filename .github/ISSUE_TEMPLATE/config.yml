@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Problems in openmediavault itself
+    url: https://github.com/openmediavault/openmediavault/issues
+    about: Storage, updates and the rest of OMV.

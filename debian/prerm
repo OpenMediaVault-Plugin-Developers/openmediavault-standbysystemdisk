@@ -1,0 +1,53 @@
+#!/bin/sh
+#
+# This file is part of openmediavault-standbysystemdisk.
+#
+# openmediavault-standbysystemdisk is free software: you can redistribute it
+# and/or modify it under the terms of the GNU General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or any later version.
+#
+# openmediavault-standbysystemdisk is distributed in the hope that it will be
+# useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with openmediavault-standbysystemdisk. If not, see
+# <http://www.gnu.org/licenses/>.
+
+set -e
+
+# Salt enables and starts the timers (dh_installsystemd runs with
+# --no-enable --no-start), so debhelper adds no stop here. Without this,
+# after "apt remove" the timers would stay active until reboot and their
+# links in timers.target.wants would be left dangling.
+#
+# A clone already running (the clone service) is left to
+# finish: stopping it would leave the standby half written. apt's own
+# pre-dpkg clone has finished before dpkg gets here.
+case "$1" in
+    remove|deconfigure)
+        for unit in standbysystemdisk-clone.timer standbysystemdisk-watch.timer \
+                standbysystemdisk-watch.service; do
+            if [ -d /run/systemd/system ]; then
+                deb-systemd-invoke stop "${unit}" >/dev/null 2>&1 || true
+            fi
+        done
+        for unit in standbysystemdisk-clone.timer standbysystemdisk-watch.timer; do
+            deb-systemd-helper disable "${unit}" >/dev/null 2>&1 || true
+        done
+    ;;
+
+    upgrade|failed-upgrade)
+    ;;
+
+    *)
+        echo "prerm called with unknown argument '$1'" >&2
+        exit 1
+    ;;
+esac
+
+#DEBHELPER#
+
+exit 0

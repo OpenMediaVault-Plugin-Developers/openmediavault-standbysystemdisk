@@ -1,0 +1,46 @@
+version: "1.0"
+type: component
+data:
+  name: omv-system-standbysystemdisk-disks-datatable-page
+  type: datatablePage
+  config:
+    hints:
+      - type: info
+        dismissible: true
+        stateId: 2b7e9c41-8d3a-4f05-b6e2-9c1d4a7f3e58
+        text: _("Every disk in the NAS, and whether it can hold the standby copy. Only an empty disk or one with an earlier standby copy can; disks with data, RAID or pool members and file systems OpenMediaVault uses are never offered.")
+    autoReload: false
+    hasSearchField: false
+    limit: 0
+    selectionType: none
+    stateId: 8a4c2e17-6f9b-4d3a-a1e5-7b0c9d2f4e86
+    rowId: devicefile
+    store:
+      proxy:
+        service: StandbySystemDisk
+        get:
+          method: getDisks
+    columns:
+      - name: _("Disk")
+        prop: devicefile
+        flexGrow: 1
+      - name: _("Model")
+        prop: model
+        flexGrow: 2
+      - name: _("Serial number")
+        prop: serial
+        flexGrow: 2
+      - name: _("Capacity")
+        prop: size
+        flexGrow: 1
+        cellTemplateName: binaryUnit
+      - name: _("Connection")
+        prop: transport
+        flexGrow: 1
+      - name: _("Usable")
+        prop: usable
+        flexGrow: 1
+        cellTemplateName: checkIcon
+      - name: _("Status")
+        prop: statustext
+        flexGrow: 3

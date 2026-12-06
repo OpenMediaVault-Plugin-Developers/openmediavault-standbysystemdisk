@@ -1,0 +1,6 @@
+version: "1.0"
+type: route
+data:
+  url: "/system/standbysystemdisk"
+  title: _("Standby system disk")
+  component: omv-system-standbysystemdisk-navigation-page

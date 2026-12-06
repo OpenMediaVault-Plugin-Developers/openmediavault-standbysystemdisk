@@ -1,0 +1,7 @@
+# openmediavault loads its salt states from /srv/salt.
+openmediavault-standbysystemdisk: dir-or-file-in-srv *
+# Plugin-Section is read by the openmediavault plugin manager.
+openmediavault-standbysystemdisk: unknown-field Plugin-Section
+# os-clone takes dpkg's front-end lock while it copies, so it never copies
+# a half-upgraded system. It never reads or writes the database itself.
+openmediavault-standbysystemdisk: uses-dpkg-database-directly [usr/sbin/os-clone]

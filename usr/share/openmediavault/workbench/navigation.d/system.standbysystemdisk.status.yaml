@@ -1,0 +1,8 @@
+version: "1.0"
+type: navigation-item
+data:
+  path: "system.standbysystemdisk.status"
+  text: _("Status")
+  position: 10
+  icon: "mdi:list-status"
+  url: "/system/standbysystemdisk/status"

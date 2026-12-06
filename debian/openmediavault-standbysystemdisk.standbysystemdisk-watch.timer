@@ -1,0 +1,12 @@
+[Unit]
+Description=Hourly check of the standby system disk (openmediavault-standbysystemdisk)
+Documentation=https://github.com/nader-eloshaiker/openmediavault-standbysystemdisk
+
+[Timer]
+# Soon after a start, so a standby marks itself started even when it
+# runs only briefly.
+OnBootSec=2min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target

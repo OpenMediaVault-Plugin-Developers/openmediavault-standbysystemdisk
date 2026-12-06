@@ -1,0 +1,165 @@
+# The clone tool contract (os-clone)
+
+The plugin does not copy anything itself. The copying is done by
+**os-clone** ([usr/sbin/os-clone](../usr/sbin/os-clone), tests and notes
+in [../os-clone](../os-clone/README.md)), which ships in this package.
+This page lists everything the plugin expects of it.
+
+Change this page, `usr/sbin/omv-standbysystemdisk` (the only plugin code
+that runs os-clone or reads its files), os-clone and the tests together.
+`tests/test_standbysystemdisk.py` checks that the settings salt writes
+and the labels the helper looks for match what os-clone reads and makes.
+
+## Where it lives
+
+| What | Path | Written by |
+|-|-|-|
+| The tool | `/usr/sbin/os-clone` | this package |
+| Settings | `/etc/os-clone/os-clone.conf` | the plugin (salt) |
+| Folders to leave out | `/etc/os-clone/excludes` | the plugin (salt) |
+| Result of the last run | `/var/lib/os-clone/status.json` | os-clone |
+| Lock while running | `/run/os-clone.lock` | os-clone |
+| The standby was started | `/var/lib/os-clone/standby-started` (on the standby's own `/`; first line: Unix time) | the plugin's watcher, while running from the standby |
+
+A different tool path can be set with
+`OMV_STANDBYSYSTEMDISK_ENGINE=/path/to/tool` in
+`/etc/default/openmediavault`. `tools/fake-os-clone` uses this for UI
+tests on a VM.
+
+## Command line
+
+| Plugin runs | Meaning |
+|-|-|
+| `os-clone --trigger manual` | Clone now, started from the web UI |
+| `os-clone --trigger timer` | Scheduled clone (`standbysystemdisk-clone.timer`) |
+| `os-clone --trigger apt` | Clone before dpkg changes packages (apt hook) |
+| `os-clone --check` | Check the standby without writing to it |
+| `os-clone --trigger ... --overwrite-started` | Copy even if the standby was started since the last copy (after the admin resumed copies) |
+| `os-clone --dry-run` | Show what a copy would do; writes nothing (for people, not the plugin) |
+| `os-clone --booted-from-standby` | Exit 0 when running from the standby |
+
+`os-clone --reverse` (rebuild a replaced main disk from the standby) is
+planned, for the command line only; the web UI will never offer it. It is
+not in os-clone yet.
+
+Output goes to stdout and stderr as plain lines. The web UI shows them
+live in the Clone now and Check dialogs, and apt shows them in its log.
+
+## Settings file
+
+Shell syntax, one `KEY="value"` per line. Salt writes it from
+`conf.service.standbysystemdisk`; os-clone only reads it.
+
+```sh
+STANDBY_ROOT_SERIAL="WD-XXXXXXXXXXXX"  # the standby disk (for /), by serial
+STANDBY_BOOT_SERIAL=""                 # split layout: the standby stick
+EXCLUDES_FILE="/etc/os-clone/excludes"
+NVRAM_LABEL="OMV standby"              # the firmware boot entry, made once
+HOLD_AFTER_UPDATE_DAYS="2"             # skip scheduled copies after a pre-update copy
+MAIL_ON_FAILURE="no"                   # the plugin's watcher mails instead
+SCHEDULE="*-*-* 03:00:00"          # informational; the plugin's timer runs it
+APT_HOOK="yes"                     # informational; the plugin's hook runs it
+```
+
+The plugin owns the timer and the apt hook. os-clone must not install its
+own when the plugin manages it (for example when `/etc/os-clone/os-clone.conf`
+starts with the openmediavault auto-generated header).
+
+`excludes` holds one absolute folder path per line, plus `#` comment
+lines. os-clone passes each as an rsync exclude anchored at `/`. The
+plugin allows only `/` followed by letters, digits and `._@+%=,:/ -`.
+
+## Status file
+
+Written atomically (temporary file, then rename) at the end of every run,
+including refused and skipped ones:
+
+```json
+{
+  "mode": "clone",
+  "trigger": "timer",
+  "started": 1796000000,
+  "finished": 1796000420,
+  "exit": 0,
+  "result": "ok",
+  "message": "Cloned 12.4 GiB to WD-XXXXXXXXXXXX",
+  "bytes": 13314398618,
+  "booted_from": "WD-YYYYYYYYYYYY",
+  "standby": "WD-XXXXXXXXXXXX",
+  "last_clone": 1796000420
+}
+```
+
+| Field | Meaning |
+|-|-|
+| `mode` | `clone`, `check` or `reverse` |
+| `trigger` | `manual`, `timer` or `apt`; empty for `--check` and `--reverse` |
+| `started`, `finished` | Unix times |
+| `exit` | the exit status below |
+| `result` | `ok`, `failed`, `refused` (exit 3, 4, 5 or 9) or `skipped` (exit 6 or 7) |
+| `message` | one line for people: what happened or what went wrong |
+| `bytes` | bytes copied by this run (0 for a check) |
+| `booted_from` | serial number of the disk that holds the running `/` |
+| `standby` | serial number of the standby disk used (for `/`) |
+| `standby_boot` | split layout: serial number of the standby stick; else empty |
+| `last_apt_clone` | finish time of the last successful clone made by the apt hook; scheduled copies are skipped for `HOLD_AFTER_UPDATE_DAYS` after it (exit 7) |
+| `last_clone` | finish time of the last **successful** clone. It is carried over from the previous status file when this run did not succeed, so a failed run never makes the standby look newer. |
+
+The plugin treats the copy as out of date when `last_clone` is missing
+or older than the limit set on the Settings page. It mails a failure when
+`result` is `failed` and `finished` is newer than the last failure it
+mailed.
+
+## Exit statuses
+
+| Exit | Meaning | apt hook |
+|-|-|-|
+| 0 | done | apt goes ahead |
+| 1 | failed; the standby may not start until a clone succeeds | apt stops |
+| 2 | usage or settings error | apt stops |
+| 3 | refused: running from the standby disk | (the plugin never calls the tool then) |
+| 4 | refused: the target is mounted, too small or holds something other than an earlier clone; nothing written | apt stops |
+| 5 | the standby disk is not connected | apt stops |
+| 6 | busy: another run holds the lock | apt stops |
+| 7 | skipped: already cloned in this apt run | apt goes ahead |
+| 8 | `--check` found problems | — |
+| 9 | this system's layout is not supported | apt stops |
+| 10 | refused: the standby was started since the last copy (it holds `/var/lib/os-clone/standby-started`); nothing written. The plugin pauses copies until the admin resumes them | apt goes ahead |
+
+## The lock
+
+os-clone holds an exclusive `flock` on `/run/os-clone.lock` for the whole
+run. The plugin shows "Copying now" and disables Clone now and Check while
+the lock is held. It tests the lock with a non-blocking shared `flock`,
+which never waits.
+
+## What os-clone guarantees (from the handoff)
+
+The plugin relies on these and does not check them again:
+
+- `rsync -aAXHx --delete` of `/` to the standby's root (ext4, label
+  `omv-standby`), a copy of the ESP, and the standby's own `fstab` and
+  GRUB set up to boot by its own UUIDs.
+- `grub-install --no-nvram` on routine runs; one NVRAM entry
+  **OMV standby**, created once and ordered after the main disk.
+- A stamp on the standby (when it was cloned), the login banner
+  `STANDBY CLONE from <date>`, **OMV standby** in its boot menu, and the
+  kernel parameter `os_clone=standby` on it, which the plugin reads to
+  tell that it runs from the standby.
+- Split layout (ESP and `/boot` on a stick): the same, with the standby
+  stick getting the ESP and `/boot` (labels `STANDBY_EFI`,
+  `omv-standby-boot`) and the standby disk getting `/` and swap.
+- Disks are identified by serial number. No automatic run while booted
+  from the standby. Refuses a target that is mounted, too small, or holds
+  anything other than a previous clone. One run per apt transaction.
+
+The plugin adds its own checks before offering a disk or starting a run
+(see [design.md](design.md)). It never relies on them instead of
+os-clone's.
+
+## Dependencies
+
+os-clone needs `rsync`, `efibootmgr`, `dosfstools`, `fdisk` (sfdisk),
+`e2fsprogs` and `util-linux`, which are `Depends:` of this package, and
+the system's own GRUB for EFI (`grub-install`, `update-grub`), which every
+supported system already has.

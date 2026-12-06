@@ -1,0 +1,13 @@
+[Unit]
+Description=Report failed or out-of-date standby system disk copies (openmediavault-standbysystemdisk)
+Documentation=https://github.com/nader-eloshaiker/openmediavault-standbysystemdisk
+ConditionPathExists=/etc/openmediavault-standbysystemdisk/config.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/omv-standbysystemdisk watch
+StateDirectory=openmediavault-standbysystemdisk
+# Mail goes through the setgid postdrop of sendmail, so no
+# NoNewPrivileges or system call filter here.
+PrivateTmp=yes
+ProtectHome=yes

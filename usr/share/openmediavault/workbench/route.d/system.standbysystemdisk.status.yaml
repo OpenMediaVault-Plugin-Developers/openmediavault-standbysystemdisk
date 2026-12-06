@@ -1,0 +1,8 @@
+version: "1.0"
+type: route
+data:
+  url: "/system/standbysystemdisk/status"
+  title: _("Status")
+  # Without this OMV never loads the page's data (getStatus).
+  editing: true
+  component: omv-system-standbysystemdisk-status-form-page

@@ -1,0 +1,212 @@
+version: "1.0"
+type: component
+data:
+  name: omv-system-standbysystemdisk-settings-form-page
+  type: formPage
+  config:
+    request:
+      service: StandbySystemDisk
+      get:
+        method: getSettings
+      post:
+        method: setSettings
+    hints:
+      - type: info
+        dismissible: true
+        stateId: 6d1f3a8e-52c4-4b7e-9e0d-1a7c4f2b8e63
+        text: _("A second disk keeps a copy of the system disk that can start the NAS. If the system disk dies, the NAS starts from the copy by itself. If an update breaks something, choose <b>OMV standby</b> in the boot menu to start the copy from before the update. Your data disks are never copied or touched.")
+    fields:
+      - type: checkbox
+        name: enable
+        label: _("Keep a standby copy of the system disk")
+        value: false
+      - type: hidden
+        name: currentserial
+        value: ""
+        submitValue: false
+      - type: hidden
+        name: currentbootserial
+        value: ""
+        submitValue: false
+      - type: hidden
+        name: split
+        value: false
+        submitValue: false
+      - type: select
+        name: standbyserial
+        label: _("Standby disk")
+        placeholder: _("Choose a disk ...")
+        hint: _("Holds the copy of the system. Only empty disks and disks with an earlier standby copy are listed. The Disks tab shows why other disks are not.")
+        value: ""
+        valueField: serial
+        textField: description
+        store:
+          proxy:
+            service: StandbySystemDisk
+            get:
+              method: getDisks
+          filters:
+            - operator: truthy
+              arg0:
+                prop: selectable
+      - type: textInput
+        name: confirmserial
+        label: _("Type the serial number of this disk to confirm")
+        hint: _("Everything on the chosen disk is erased at the first copy. Type its serial number exactly as shown above.")
+        value: ""
+        autocomplete: "off"
+        modifiers:
+          - type: visible
+            constraint:
+              operator: and
+              arg0:
+                operator: notEmpty
+                arg0:
+                  prop: standbyserial
+              arg1:
+                operator: ne
+                arg0:
+                  prop: standbyserial
+                arg1:
+                  prop: currentserial
+      - type: select
+        name: standbybootserial
+        label: _("Standby boot stick")
+        placeholder: _("Choose a stick or disk ...")
+        hint: _("This NAS starts from a separate stick (the EFI system partition and /boot are not on the system disk), so the standby needs one too. Only empty devices and earlier standby boot sticks are listed.")
+        value: ""
+        valueField: serial
+        textField: description
+        store:
+          proxy:
+            service: StandbySystemDisk
+            get:
+              method: getDisks
+          filters:
+            - operator: truthy
+              arg0:
+                prop: bootselectable
+        modifiers:
+          - type: visible
+            constraint:
+              operator: truthy
+              arg0:
+                prop: split
+      - type: textInput
+        name: confirmbootserial
+        label: _("Type the serial number of this stick to confirm")
+        hint: _("Everything on the chosen stick is erased at the first copy. Type its serial number exactly as shown above.")
+        value: ""
+        autocomplete: "off"
+        modifiers:
+          - type: visible
+            constraint:
+              operator: and
+              arg0:
+                operator: notEmpty
+                arg0:
+                  prop: standbybootserial
+              arg1:
+                operator: ne
+                arg0:
+                  prop: standbybootserial
+                arg1:
+                  prop: currentbootserial
+      - type: select
+        name: schedule
+        label: _("Copy automatically")
+        value: daily
+        store:
+          data:
+            - ["daily", _("Every day")]
+            - ["weekly", _("Every Sunday")]
+            - ["off", _("No, only before updates and by hand")]
+      - type: select
+        name: hour
+        label: _("At")
+        hint: _("Local time, by the system's clock (System > Date & Time).")
+        value: 3
+        store:
+          data:
+            - [0, "00:00"]
+            - [1, "01:00"]
+            - [2, "02:00"]
+            - [3, "03:00"]
+            - [4, "04:00"]
+            - [5, "05:00"]
+            - [6, "06:00"]
+            - [7, "07:00"]
+            - [8, "08:00"]
+            - [9, "09:00"]
+            - [10, "10:00"]
+            - [11, "11:00"]
+            - [12, "12:00"]
+            - [13, "13:00"]
+            - [14, "14:00"]
+            - [15, "15:00"]
+            - [16, "16:00"]
+            - [17, "17:00"]
+            - [18, "18:00"]
+            - [19, "19:00"]
+            - [20, "20:00"]
+            - [21, "21:00"]
+            - [22, "22:00"]
+            - [23, "23:00"]
+        modifiers:
+          - type: visible
+            constraint:
+              operator: ne
+              arg0:
+                prop: schedule
+              arg1: "off"
+      - type: checkbox
+        name: aptclone
+        label: _("Copy before every update")
+        value: true
+        hint: _("Before packages are installed or updated, the system is copied first, so the standby holds the system as it was before the update. If that copy fails, the update does not go ahead; turn this off to update anyway.")
+      - type: select
+        name: holddays
+        label: _("Keep the copy from before an update for")
+        value: 2
+        hint: _("Automatic copies are skipped for this long after a copy made before an update, so that if the update causes a problem that shows later, the standby still holds the system from before it. Copy now always runs.")
+        store:
+          data:
+            - [0, _("No, the next automatic copy replaces it")]
+            - [1, _("1 day")]
+            - [2, _("2 days")]
+            - [3, _("3 days")]
+            - [7, _("1 week")]
+            - [14, _("2 weeks")]
+        modifiers:
+          - type: visible
+            constraint:
+              operator: truthy
+              arg0:
+                prop: aptclone
+      - type: select
+        name: staledays
+        label: _("Warn when the last good copy is older than")
+        value: 3
+        hint: _("Shown on this page and the dashboard, and mailed when notifications are on (System › Notification › Events).")
+        store:
+          data:
+            - [1, _("1 day")]
+            - [2, _("2 days")]
+            - [3, _("3 days")]
+            - [7, _("1 week")]
+            - [14, _("2 weeks")]
+            - [30, _("1 month")]
+      - type: divider
+        title: _("Advanced")
+      - type: textarea
+        name: excludes
+        label: _("Folders not to copy")
+        value: ""
+        rows: 4
+        hint: _("Optional. One full folder path per line, for large folders on the system disk that the standby does not need, such as caches. Data disks are never copied, so they need no entry here.")
+    buttons:
+      - template: submit
+      - template: cancel
+        execute:
+          type: url
+          url: "/system/standbysystemdisk"

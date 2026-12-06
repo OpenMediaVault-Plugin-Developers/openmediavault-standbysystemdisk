@@ -1,0 +1,14 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+# Salt (omv-salt deploy run standbysystemdisk) enables and starts the
+# timers, not dpkg.
+override_dh_installsystemd:
+	dh_installsystemd --name=standbysystemdisk-clone --no-enable --no-start
+	dh_installsystemd --name=standbysystemdisk-watch --no-enable --no-start
+
+# The top-level Makefile is a developer helper only; keep debhelper's
+# build system away from it.
+override_dh_auto_clean override_dh_auto_build override_dh_auto_test override_dh_auto_install:
