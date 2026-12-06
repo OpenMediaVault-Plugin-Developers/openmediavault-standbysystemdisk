@@ -4,8 +4,9 @@
 [🐞 Report a problem](https://github.com/nader-eloshaiker/openmediavault-standbysystemdisk/issues)
 
 An [OpenMediaVault](https://www.openmediavault.org/) 8 plugin that keeps
-a **startable copy of the system disk** on a second disk, refreshed every
-night and before every update.
+a **startable copy of the system disk** on a second disk, kept up to
+date once changes have settled (by default, when the system has stayed
+the same for 2 days).
 
 - **The system disk dies**: the NAS starts from the copy by itself.
   (With the USB stick layout, if the disk dies but its stick still
@@ -57,6 +58,11 @@ manual restore; this copy is ready to start.
   serial number and size are shown), type its serial number to confirm,
   pick when copies are made, Save and Apply. With the USB stick layout,
   choose and confirm the standby stick the same way.
+- **Copy changes**: *Once they have settled* (the default) copies a
+  change only after the system has stayed the same for *Settled means
+  unchanged for* (default 2 days), so a change that breaks something is
+  not copied before you notice. See below. *Every time* copies at every
+  scheduled time and before every update.
 - **Status**: how old the copy is, how the last run went, which disk the
   NAS is running from. **Clone now** makes a copy straight away; **Check**
   checks the copy without changing it.
@@ -69,12 +75,30 @@ To get a mail when a copy fails, when the copy is out of date, or when
 the NAS starts from the standby, turn on notifications (System ›
 Notification) and tick *Standby system disk* under Events.
 
+## Changes are copied once they have settled
+
+A change to the system (a package, a setting in OMV, a file in `/etc`,
+`/boot`, `/opt`, `/home`, `/root`, `/srv` or `/usr/local`) reaches the
+standby only after the system has stayed the same for the settle time.
+Each new change starts the count again. Logs and caches do not count.
+
+- A change that breaks something is not copied before you notice: the
+  standby still holds the system from before it.
+- The Status page shows what changed and when it will be copied.
+- **Clone now** copies at once, when you know the system works.
+- If the system keeps changing, the standby gets older; after the time
+  set in *Warn when the last good copy is older than*, the Status page
+  (and a mail) says so.
+
 ## Copy before every update
 
 With this on, each apt run (Update Management, `apt`, `omv-upgrade`)
-copies the system first. If that copy fails, **the update does not go
-ahead**, so the standby always holds a system that worked. To update
-anyway, turn the option off, or run apt with `STANDBYSYSTEMDISK_SKIP=1`:
+brings the standby up to date first. With changes copied once settled,
+an unsettled system is not copied: the update goes ahead, and the
+standby keeps the last settled system, which is from before the update
+too. Otherwise the system is copied first. If that copy fails, **the
+update does not go ahead**, so the standby always holds a system that
+worked. To update anyway, turn the option off, or run apt with `STANDBYSYSTEMDISK_SKIP=1`:
 
 ```sh
 STANDBYSYSTEMDISK_SKIP=1 apt-get upgrade
@@ -83,10 +107,11 @@ STANDBYSYSTEMDISK_SKIP=1 apt-get upgrade
 When the NAS is running from the standby, updates always go ahead
 without a copy.
 
-*Keep the copy from before an update for* (default 2 days) skips the
-automatic copies for that long after a copy made before an update. If an
-update causes a problem that only shows later, the standby still holds
-the system from before it. **Clone now** always copies.
+After an update the packages have changed, so the update itself must
+settle before it is copied: if it causes a problem that only shows
+later, the standby still holds the system from before it. (With *Every
+time*, *Keep the copy from before an update for* does this instead.)
+**Clone now** always copies.
 
 ## When the NAS starts from the standby
 
@@ -124,7 +149,7 @@ on. Then:
 
 ## Pausing copies
 
-**Pause / resume copies** on the Status page stops the nightly copy and
+**Pause / resume copies** on the Status page stops the scheduled copy and
 the copy before updates; click it again to turn them back on. Use it
 while you work on the system and want the standby to keep what it has.
 "Standby copy" on the Status page says whether copies are paused.
@@ -132,11 +157,11 @@ Updates go ahead without a copy while paused.
 
 ## Major OMV upgrades
 
-The upgrade runs through apt, so the standby gets the system from just
-before it. It is kept for the days set in *Keep the copy from before an
-update*, then replaced by the next scheduled copy. To keep it longer
-while you check the upgraded system, click **Pause / resume copies**,
-and click it again when you are happy.
+The upgrade runs through apt, so the standby holds the system from
+before it. The upgraded system reaches the standby only after it has
+stayed the same for the settle time. To keep the old system longer
+while you check the upgraded one, click **Pause / resume copies**, and
+click it again when you are happy.
 
 ## Building
 

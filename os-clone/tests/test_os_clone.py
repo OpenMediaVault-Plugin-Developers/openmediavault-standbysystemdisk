@@ -496,6 +496,168 @@ class TestPackagingFiles(unittest.TestCase):
             self.assertIn(f, oc.ROOT_EXCLUDES)
 
 
+class TestSettledCopies(unittest.TestCase):
+    """SCHEDULED_COPY="settled": copy a change once the system has stayed
+    the same for SETTLE_DAYS."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        r = self.root = self.tmp.name
+        for d in ("etc/openmediavault", "var/lib/dpkg", "var/log", "boot",
+                  "root/.cache", "opt/app", "home", "state"):
+            os.makedirs(os.path.join(r, d))
+        self.write("etc/openmediavault/config.xml", "<config/>")
+        self.write("var/lib/dpkg/status", "Package: a\n")
+        self.write("boot/vmlinuz-1", "k")
+        self.write("opt/app/compose.yml", "services: {}")
+        self.s = dict(SETTINGS, scheduled_copy="settled", settle_days=2.0)
+        self.old = oc.FINGERPRINT, oc.CHANGES
+        oc.FINGERPRINT = os.path.join(r, "state", "fingerprint")
+        oc.CHANGES = os.path.join(r, "state", "changes.json")
+
+    def tearDown(self):
+        oc.FINGERPRINT, oc.CHANGES = self.old
+        self.tmp.cleanup()
+
+    def write(self, rel, text, mtime=None):
+        path = os.path.join(self.root, rel)
+        with open(path, "w") as f:
+            f.write(text)
+        if mtime:
+            os.utime(path, (mtime, mtime))
+
+    def fp(self, s=None, excludes=()):
+        return oc.fingerprint(s or self.s, list(excludes), root=self.root)[0]
+
+    def save(self, when=1000):
+        d, a = oc.fingerprint(self.s, [], root=self.root)
+        oc.write_json_file(oc.FINGERPRINT, {"digest": d, "areas": a,
+                                            "copied": when})
+
+    def track(self, now):
+        d, a = oc.fingerprint(self.s, [], root=self.root)
+        return oc.track_changes(oc.read_fingerprint(), d, a, now)
+
+    # -- the fingerprint ---------------------------------------------------
+
+    def test_same_system_same_fingerprint(self):
+        self.assertEqual(self.fp(), self.fp())
+
+    def test_settings_packages_and_boot_files_count(self):
+        for rel, text in (("etc/openmediavault/config.xml", "<config>x"),
+                          ("var/lib/dpkg/status", "Package: b\n"),
+                          ("boot/initrd.img-1", "i"),
+                          ("opt/app/compose.yml", "services: {web: {}}")):
+            before = self.fp()
+            self.write(rel, text)
+            self.assertNotEqual(before, self.fp(), rel)
+
+    def test_etc_counts_contents_not_times(self):
+        before = self.fp()
+        self.write("etc/openmediavault/config.xml", "<config/>",
+                   mtime=1700000000)
+        self.assertEqual(before, self.fp())
+
+    def test_logs_history_and_caches_do_not_count(self):
+        before = self.fp()
+        self.write("var/log/syslog", "noise")
+        self.write("root/.bash_history", "ls")
+        self.write("root/.cache/pip", "x")
+        self.assertEqual(before, self.fp())
+
+    def test_left_out_folders_do_not_count_but_the_list_does(self):
+        before = self.fp(excludes=["/opt/app"])
+        self.write("opt/app/compose.yml", "changed")
+        self.assertEqual(before, self.fp(excludes=["/opt/app"]))
+        self.assertNotEqual(before, self.fp(excludes=[]))
+
+    def test_a_new_standby_counts(self):
+        self.assertNotEqual(self.fp(), self.fp(dict(self.s,
+                                                    root_serial="OTHER")))
+
+    # -- tracking changes --------------------------------------------------
+
+    def test_nothing_waits_before_the_first_fingerprint(self):
+        self.write("etc/openmediavault/config.xml", "<config>x")
+        self.assertIsNone(self.track(2000))
+        self.assertFalse(os.path.exists(oc.CHANGES))
+        self.assertEqual(oc.plan(self.s, "timer", {"root": "copy"}, None,
+                                 None, 2000), "copy")
+
+    def test_no_change_since_the_copy(self):
+        self.save()
+        self.assertIsNone(self.track(2000))
+        self.assertFalse(os.path.exists(oc.CHANGES))
+
+    def test_a_change_is_noted_once_with_its_area(self):
+        self.save()
+        self.write("etc/openmediavault/config.xml", "<config>x")
+        ch = self.track(2000)
+        self.assertEqual(ch["since"], 2000)
+        self.assertEqual(ch["areas"], ["/etc"])
+        self.assertEqual(self.track(9000)["since"], 2000)   # same change
+
+    def test_a_new_change_restarts_the_count(self):
+        self.save()
+        self.write("etc/openmediavault/config.xml", "<config>x")
+        self.track(2000)
+        self.write("opt/app/compose.yml", "services: {web: {}}")
+        ch = self.track(5000)
+        self.assertEqual(ch["since"], 5000)
+        self.assertEqual(ch["areas"], ["/etc", "/opt"])
+
+    def test_undoing_a_change_clears_it(self):
+        self.save()
+        self.write("etc/openmediavault/config.xml", "<config>x")
+        self.track(2000)
+        self.write("etc/openmediavault/config.xml", "<config/>")
+        self.assertIsNone(self.track(3000))
+        self.assertFalse(os.path.exists(oc.CHANGES))
+
+    # -- the decision ------------------------------------------------------
+
+    def test_plan(self):
+        copy, D = {"root": "copy"}, 86400
+        saved = {"digest": "a"}
+        ch = {"since": 0}
+        for trigger in ("timer", "apt"):
+            self.assertEqual(oc.plan(self.s, trigger, copy, saved, None, D),
+                             "unchanged")
+            self.assertEqual(oc.plan(self.s, trigger, copy, saved, ch, D),
+                             "waiting")
+            self.assertEqual(oc.plan(self.s, trigger, copy, saved, ch, 2 * D),
+                             "copy")
+        # Clone now, Every time, no saved fingerprint, an empty standby.
+        self.assertEqual(oc.plan(self.s, "manual", copy, saved, ch, D), "copy")
+        self.assertEqual(oc.plan(dict(self.s, scheduled_copy="always"),
+                                 "timer", copy, saved, None, D), "copy")
+        self.assertEqual(oc.plan(self.s, "timer", copy, None, ch, D), "copy")
+        self.assertEqual(oc.plan(self.s, "apt", {"root": "empty"}, saved, ch,
+                                 D), "copy")
+
+    def test_forget_clears_both_files(self):
+        self.save()
+        self.write("etc/openmediavault/config.xml", "<config>x")
+        self.track(2000)
+        oc.forget_fingerprint()
+        self.assertIsNone(oc.read_fingerprint())
+        self.assertFalse(os.path.exists(oc.CHANGES))
+
+    def test_settings(self):
+        base = {"STANDBY_ROOT_SERIAL": "X"}
+        st = oc.settings(base)
+        self.assertEqual((st["scheduled_copy"], st["settle_days"]),
+                         ("always", 2.0))
+        st = oc.settings(dict(base, SCHEDULED_COPY="settled",
+                              SETTLE_DAYS="3"))
+        self.assertEqual((st["scheduled_copy"], st["settle_days"]),
+                         ("settled", 3.0))
+        for bad in ({"SCHEDULED_COPY": "changed"}, {"SETTLE_DAYS": "x"},
+                    {"SETTLE_DAYS": "-1"}):
+            with self.assertRaises(oc.Stop):
+                oc.settings(dict(base, **bad))
+
+
 class TestReverse(unittest.TestCase):
     """--reverse: rebuild the main system from the standby."""
 

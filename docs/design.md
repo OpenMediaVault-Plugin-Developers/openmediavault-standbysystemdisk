@@ -18,9 +18,32 @@ nightly and before every apt run covers both failures:
 - **Bad update**: choose **OMV standby** in the boot menu; it holds the
   system as it was before the update.
 
-The second case holds for *Keep the copy from before an update* (default
-2 days): scheduled copies are skipped that long after a copy made by the
-apt hook. Then the next scheduled copy replaces it.
+A copy made by the clock trusts that the system is good at that moment,
+and the likely trouble is a change that breaks something during the
+day: it would reach the standby that night, and few people pause copies
+before a change they think is safe. So by default (*Copy changes: Once
+they have settled*) a change is copied only after the system has stayed
+the same for a few days (*Settled means unchanged for*, default 2). Any
+new change restarts the count, so a bad change cannot ride along with an
+earlier good one. The same rule holds before an update: if the system
+has not settled, the update goes ahead without a copy, and the standby
+keeps the last settled system, which is from before the update too.
+This replaces the hold after an update, which only covered updates.
+
+os-clone fingerprints what makes up the system (packages, `/etc` with
+the OMV settings, boot files, `/opt`, `/home`, `/root`, `/srv`,
+`/usr/local`); logs, caches and history do not count. The watcher notes
+changes hourly, so they settle from when they were made and the Status
+page shows what is waiting. The fingerprint is deleted before the
+standby is written and when a check fails, so a half-written or damaged
+standby is always copied again.
+
+There is no "copy anyway after N days": that would copy whatever the
+system is on that day, the case this guards against. If the system keeps
+changing, the out-of-date warning says so and suggests **Clone now**:
+the admin, not a timer, says the system works. *Every time* keeps the
+old behaviour, for a system disk that also holds app data that should
+reach the standby every night.
 
 ## Pieces
 
@@ -141,9 +164,9 @@ resumes them.
   plugins. An OMV 9 release is a new line, tested again.
 - `omv-release-upgrade` runs apt, so the hook copies the OMV 8 system to
   the standby first. If the upgrade goes wrong, the standby starts OMV 8.
-- After a major upgrade, the next scheduled copy replaces that OMV 8
-  copy. The README advises turning the schedule off for a few days around
-  a major upgrade.
+- After a major upgrade, the OMV 9 system reaches the standby only once
+  it has settled. The README advises **Pause / resume copies** to keep
+  the OMV 8 copy longer.
 
 ## Open questions
 

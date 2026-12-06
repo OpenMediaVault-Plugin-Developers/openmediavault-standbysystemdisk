@@ -26,6 +26,17 @@
 			"enum": ["off", "daily", "weekly"],
 			"default": "daily"
 		},
+		"copywhen": {
+			"type": "string",
+			"enum": ["settled", "always"],
+			"default": "settled"
+		},
+		"settledays": {
+			"type": "integer",
+			"minimum": 1,
+			"maximum": 14,
+			"default": 2
+		},
 		"hour": {
 			"type": "integer",
 			"minimum": 0,
@@ -46,7 +57,7 @@
 			"type": "integer",
 			"minimum": 1,
 			"maximum": 60,
-			"default": 3
+			"default": 7
 		},
 		"excludes": {
 			"type": "string",

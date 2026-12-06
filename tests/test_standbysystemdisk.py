@@ -87,7 +87,7 @@ class Temp(unittest.TestCase):
         self.patches = []
         for name in ("CONFIG", "ENGINE_STATUS", "ENGINE_LOCK", "WATCH_STATE",
                      "OMV_DEFAULTS", "BOOT_ID", "CMDLINE", "PAUSE_STATE",
-                     "ENGINE_STARTED", "ENGINE_STAMP"):
+                     "ENGINE_STARTED", "ENGINE_STAMP", "ENGINE_CHANGES"):
             self.patch(name, os.path.join(self.tmp, name.lower()))
         self.patch("EFI_DIR", self.tmp)  # exists: UEFI
         self.patch("next_scheduled_run", lambda: None)
@@ -349,6 +349,43 @@ class TestStatus(Temp):
         os.remove(ssd.ENGINE_STATUS)
         self.assertEqual(self.status()["state"], "stale")
 
+    def test_nothing_changed_keeps_the_standby_current(self):
+        self.fake_engine()
+        self.put_status(result="skipped", exit=7,
+                        last_clone=self.NOW - 10 * 86400,
+                        last_unchanged=self.NOW - 3600)
+        st = self.status()
+        self.assertEqual(st["state"], "ok")
+        self.assertFalse(st["stale"])
+        self.assertEqual(st["last_unchanged"], self.NOW - 3600)
+        self.assertEqual(st["last_clone"], self.NOW - 10 * 86400)
+        # A check older than the copy says nothing new.
+        self.put_status(result="ok", last_clone=self.NOW - 4 * 86400,
+                        last_unchanged=self.NOW - 5 * 86400)
+        st = self.status()
+        self.assertIsNone(st["last_unchanged"])
+        self.assertEqual(st["state"], "stale")
+
+    def test_changes_waiting_to_settle(self):
+        self.fake_engine()
+        self.put_status(result="skipped", last_clone=self.NOW - 86400)
+        ssd.write_json(ssd.ENGINE_CHANGES, {"since": self.NOW - 3600,
+                                            "areas": ["/etc", "/opt"]})
+        p = self.status()["pending"]
+        self.assertEqual(p["areas"], ["/etc", "/opt"])
+        self.assertEqual(p["settle_at"], self.NOW - 3600 + 2 * 86400)
+        self.assertIsNone(self.status(copywhen="always")["pending"])
+
+    def test_copywhen_setting(self):
+        with open(ssd.CONFIG, "w") as f:
+            json.dump({"enable": True}, f)
+        self.assertEqual(ssd.load_config()["copywhen"], "settled")
+        self.assertEqual(ssd.load_config()["settledays"], 2)
+        with open(ssd.CONFIG, "w") as f:
+            json.dump({"copywhen": "always"}, f)
+        self.assertEqual(ssd.load_config()["copywhen"], "always")
+        self.assertEqual(self.status(copywhen="always")["copywhen"], "always")
+
     def test_failed(self):
         self.fake_engine()
         self.put_status(result="failed", exit=1, last_clone=self.NOW - 60)
@@ -510,6 +547,29 @@ class TestWatch(Temp):
         self.put_status(result="ok", last_clone=self.NOW - 3600,
                         finished=self.NOW - 3600)
         self.assertEqual(self.watch(), [])
+
+    def test_notes_changes_hourly(self):
+        self.put_status(result="ok", last_clone=self.NOW - 3600,
+                        finished=self.NOW - 3600)
+        self.watch()
+        self.assertEqual(self.engine_args_seen(), ["--note-changes"])
+
+    def test_no_note_with_every_time(self):
+        self.put_status(result="ok", last_clone=self.NOW - 3600,
+                        finished=self.NOW - 3600)
+        self.watch(copywhen="always")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "args")))
+
+    def test_stale_mail_says_changes_have_not_settled(self):
+        bodies = []
+        self.put_status(result="ok", last_clone=self.NOW - 9 * 86400,
+                        finished=self.NOW - 9 * 86400)
+        ssd.write_json(ssd.ENGINE_CHANGES, {"since": self.NOW - 3600,
+                                            "areas": ["/etc"]})
+        ssd.watch(self.NOW, lambda subj, body: bodies.append(body) or True,
+                  self.devices, config())
+        self.assertTrue(any("have not settled" in b and "Clone now" in b
+                            for b in bodies), bodies)
 
     def test_failure_mailed_once(self):
         self.put_status(result="failed", exit=1, finished=self.NOW - 60,
@@ -1000,6 +1060,7 @@ class TestPackaging(unittest.TestCase):
         read_keys = set(re.findall(r'conf\.get\("([A-Z_]+)"', engine))
         for key in ("STANDBY_ROOT_SERIAL", "STANDBY_BOOT_SERIAL",
                     "HOLD_AFTER_UPDATE_DAYS", "MAIL_ON_FAILURE",
+                    "SCHEDULED_COPY",
                     "NVRAM_LABEL", "EXCLUDES_FILE"):
             self.assertIn(key, written)
             self.assertIn(key, read_keys)
