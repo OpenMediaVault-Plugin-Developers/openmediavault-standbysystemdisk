@@ -68,7 +68,7 @@ STARTED = "/var/lib/os-clone/standby-started"
 # pauses copies when it finds it, then deletes it.
 REBUILT = "/var/lib/os-clone/rebuilt"
 # The standby's key: 64 random hex digits that a copy started by hand
-# (--trigger manual, Clone now) leaves on the standby, at KEY on its / and,
+# (--trigger manual, Copy now) leaves on the standby, at KEY on its / and,
 # in the split layout, at BOOT_KEY on its /boot (the stick). The main
 # system keeps only the key's SHA-256, at KEY_DIGEST. A scheduled or
 # pre-update copy writes only to a standby that holds the key (else exit
@@ -120,6 +120,22 @@ ISSUE = "/etc/issue.d/os-clone-standby.issue"
 MOTD = "/etc/update-motd.d/99-os-clone-standby"
 GRUB_CFG = "/etc/default/grub.d/zz-os-clone-standby.cfg"
 OWN_FILES = (STAMP, ISSUE, MOTD, GRUB_CFG)
+# Boot managers such as rEFInd draw /.VolumeBadge.png from an ESP's root
+# on its menu entries: the standby's ESP gets this picture after each
+# copy, so its entry shows that it is the standby. Main never has this
+# picture; it may have another badge (a boot manager's RAID 1 tag, say).
+BADGE_SRC = "/usr/share/os-clone/standby-badge.png"
+ESP_BADGE = "/boot/efi/.VolumeBadge.png"
+
+
+def has_standby_badge(root):
+    """Whether the ESP mounted under root carries the standby's badge (not
+    another one)."""
+    try:
+        with open(BADGE_SRC, "rb") as a, open(root + ESP_BADGE, "rb") as b:
+            return a.read() == b.read()
+    except OSError:
+        return False
 
 ROOT_EXCLUDES = ("/dev/*", "/proc/*", "/sys/*", "/run/*", "/tmp/*",
                  "/mnt/*", "/media/*", "/lost+found", "/swapfile",
@@ -1067,7 +1083,7 @@ def key_matches(key, digest):
 def unconfirmed(why):
     return Stop(E_UNCONFIRMED, "%s, so nothing was written. Scheduled and "
                 "pre-update copies write only to a standby that holds the "
-                "key of this system's last copy started by hand (Clone now)"
+                "key of this system's last copy started by hand (Copy now)"
                 % why)
 
 
@@ -1097,12 +1113,12 @@ def confirm_standby(trigger, states, nodes, boot_disk, root_disk, dry_run):
         return
     digest = read_digest()
     if not digest:
-        raise unconfirmed("no copy started by hand (Clone now) has been made "
+        raise unconfirmed("no copy started by hand (Copy now) has been made "
                           "to this standby since os-clone 0.2.0")
     for kind, d in (("boot", boot_disk), ("root", root_disk)):
         if d and states[kind] == "empty":
             raise unconfirmed("the standby %s %s is empty: a new standby "
-                              "gets its first copy only from Clone now" % (
+                              "gets its first copy only from Copy now" % (
                                   "stick" if kind == "boot" else "disk",
                                   d["serial"]))
     if dry_run:
@@ -1319,8 +1335,15 @@ def fix_copy(main, standby, nodes, when):
     write_file(t + GRUB_CFG,
                "# Written by os-clone on the standby copy only.\n"
                "GRUB_DISTRIBUTOR=\"OMV standby\"\n"
-               "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT %s %s\"\n"
+               # _LINUX, not _LINUX_DEFAULT: Debian leaves _DEFAULT out of
+               # the recovery entry, which would then lack both.
+               "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX %s %s\"\n"
                % (MARKER, resume_option(standby)))
+    if os.path.isfile(BADGE_SRC):
+        with open(BADGE_SRC, "rb") as f:
+            badge = f.read()
+        with open(t + ESP_BADGE, "wb") as f:
+            f.write(badge)
 
 
 def resume_option(standby):
@@ -1342,6 +1365,8 @@ def fix_main(running, target, nodes, started=None):
             os.remove(TARGET + rel)
         except FileNotFoundError:
             pass
+    if has_standby_badge(TARGET):
+        os.remove(TARGET + ESP_BADGE)
     write_file(TARGET + REBUILT, "%d\n" % (started or 0))
     # The rebuilt main system trusts the standby it was rebuilt from (the
     # running system), so scheduled copies go on once they are resumed.
@@ -1412,6 +1437,9 @@ def verify_copy(main, standby, grub_cfg, fstab_text, as_standby=True):
         for rel in OWN_FILES + (STARTED,):
             if os.path.exists(TARGET + rel):
                 problems.append("%s is on the new main disk" % rel)
+        if has_standby_badge(TARGET):
+            problems.append("%s (the standby badge) is on the new main disk"
+                            % ESP_BADGE)
     for rel in ("/boot/efi/EFI/BOOT/BOOTX64.EFI",
                 "/boot/efi/EFI/debian/grubx64.efi"):
         if not os.path.isfile(TARGET + rel):
@@ -1823,7 +1851,7 @@ def key_problems(standby):
     and pre-update copies would write to it."""
     digest = read_digest()
     if not digest:
-        return ["no copy started by hand (Clone now) has been made to this "
+        return ["no copy started by hand (Copy now) has been made to this "
                 "standby since os-clone 0.2.0, so scheduled and pre-update "
                 "copies do not write to it"]
     keys = [read_key(TARGET, KEY)]
